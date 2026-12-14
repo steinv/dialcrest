@@ -68,22 +68,9 @@
       "**/.*",
       "**/node_modules/**"
     ],
+    "cleanUrls": true,
     "predeploy": [
       "npm --prefix site run build"
-    ],
-    "rewrites": [
-      {
-        "source": "/privacy",
-        "destination": "/privacy.html"
-      },
-      {
-        "source": "/faq",
-        "destination": "/faq.html"
-      },
-      {
-        "source": "/terms",
-        "destination": "/terms.html"
-      }
     ],
     "headers": [
       {
