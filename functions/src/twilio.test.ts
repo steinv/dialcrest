@@ -225,7 +225,7 @@ describe('isValidTwilioSignature — host binding and fail-closed', () => {
     });
 });
 
-interface FakeNumber { sid: string; phoneNumber?: string; voiceApplicationSid: string; smsUrl: string; statusCallback: string }
+interface FakeNumber { sid: string; phoneNumber?: string; voiceApplicationSid: string; smsUrl: string; smsApplicationSid?: string; statusCallback: string }
 interface FakeSender { sid: string; sender_id: string; webhook?: { callback_url?: string; callback_method?: string } }
 
 /** The slice of the Twilio REST client twilio.ts uses, recording every update. */
@@ -316,6 +316,58 @@ describe('configureSelectedNumbers across a webhook host change', () => {
             smsUrl: `${EDGE_BASE}/twilioIncomingMessage`, statusCallback: `${EDGE_BASE}/twilioCallStatusChanges`,
         });
         expect(dbTree().twilio[SID].numbers.PN1.original).toEqual(original);
+    });
+});
+
+describe('configureSelectedNumbers with a leftover SMS TwiML App', () => {
+    beforeEach(() => {
+        process.env.WEBHOOK_PUBLIC_BASE_URL = EDGE_BASE;
+    });
+
+    const ours = `${EDGE_BASE}/twilioIncomingMessage`;
+    const statusCallback = `${EDGE_BASE}/twilioCallStatusChanges`;
+    const original = () => dbTree().twilio[SID].numbers.PN1.original;
+
+    it('clears the app on a new number and snapshots it', async () => {
+        await seedTwimlApps(SID, { incoming: 'AP-in' });
+        const client = fakeTwilioClient({
+            numbers: [{ sid: 'PN1', voiceApplicationSid: 'AP-old', smsUrl: '', smsApplicationSid: 'AP-old', statusCallback: '' }],
+        });
+        twilioFactory().mockReturnValue(client);
+
+        await lastValueFrom(configureSelectedNumbers(SID, 'tok', ['PN1']));
+
+        expect(client.numberUpdates[0].params).toMatchObject({ smsApplicationSid: '', smsUrl: ours });
+        expect(original()).toMatchObject({ voiceApplicationSid: 'AP-old', smsApplicationSid: 'AP-old' });
+    });
+
+    it('repairs a number an older build configured, adding only the app to its snapshot', async () => {
+        await seedTwimlApps(SID, { incoming: 'AP-in' });
+        await admin.database().ref(`/twilio/${SID}/numbers/PN1/original`).set({ voiceUrl: 'https://tenant.example/voice' });
+        const client = fakeTwilioClient({
+            numbers: [{ sid: 'PN1', voiceApplicationSid: 'AP-in', smsUrl: ours, smsApplicationSid: 'AP-old', statusCallback }],
+        });
+        twilioFactory().mockReturnValue(client);
+
+        const result = await lastValueFrom(configureSelectedNumbers(SID, 'tok', ['PN1']));
+
+        expect(result.configured).toEqual(['PN1']);
+        expect(client.numberUpdates[0].params).toMatchObject({ smsApplicationSid: '', smsUrl: ours });
+        expect(original()).toEqual({ voiceUrl: 'https://tenant.example/voice', smsApplicationSid: 'AP-old' });
+    });
+
+    it('puts the app back when the number is deselected', async () => {
+        await seedTwimlApps(SID, { incoming: 'AP-in' });
+        await admin.database().ref(`/twilio/${SID}/numbers/PN1/original`).set({ smsUrl: '', smsApplicationSid: 'AP-old' });
+        const client = fakeTwilioClient({
+            numbers: [{ sid: 'PN1', voiceApplicationSid: 'AP-in', smsUrl: ours, smsApplicationSid: '', statusCallback }],
+        });
+        twilioFactory().mockReturnValue(client);
+
+        const result = await lastValueFrom(configureSelectedNumbers(SID, 'tok', []));
+
+        expect(result.restored).toEqual(['PN1']);
+        expect(client.numberUpdates[0].params).toMatchObject({ smsApplicationSid: 'AP-old' });
     });
 });
 

@@ -381,6 +381,8 @@ interface OriginalNumberConfig {
     statusCallbackMethod: string;
     smsUrl: string;
     smsMethod: string;
+    /** Absent from snapshots taken before we cleared the number's SMS TwiML App. */
+    smsApplicationSid?: string;
 }
 
 function originalConfigRef(db: Database, accountSid: string, numberSid: string) {
@@ -511,7 +513,8 @@ function restoreWhatsappWebhook(
  * a directly-configured voiceUrl, so a number left over from prior manual
  * setup with some other TwiML App would otherwise silently never reach
  * twilioIncomingCall. Routing through our own App sidesteps that precedence
- * fight entirely instead of just clearing voiceUrl.
+ * fight entirely instead of just clearing voiceUrl. SMS has the same precedence
+ * (smsApplicationSid wins over smsUrl), so a leftover SMS app is cleared.
  *
  * The snapshot is written only when one doesn't already exist. configureNumber
  * can run again on a number we've partially configured before (e.g. an older
@@ -526,7 +529,14 @@ function configureNumber(
     const ref = originalConfigRef(db, accountSid, number.sid);
     const snapshot$ = from(ref.once('value')).pipe(
         switchMap((snapshot) => {
-            if (snapshot.exists()) return of(undefined);
+            if (snapshot.exists()) {
+                // An older build took this snapshot without the SMS TwiML App, and left
+                // that app in place: add it now, before the update below clears it.
+                const existing = snapshot.val() as OriginalNumberConfig;
+                return number.smsApplicationSid && existing.smsApplicationSid === undefined ?
+                    from(db.ref(`/twilio/${accountSid}/numbers/${number.sid}/original/smsApplicationSid`).set(number.smsApplicationSid)) :
+                    of(undefined);
+            }
             const original: OriginalNumberConfig = {
                 voiceUrl: number.voiceUrl ?? '',
                 voiceMethod: number.voiceMethod ?? 'POST',
@@ -537,6 +547,7 @@ function configureNumber(
                 statusCallbackMethod: number.statusCallbackMethod ?? 'POST',
                 smsUrl: number.smsUrl ?? '',
                 smsMethod: number.smsMethod ?? 'POST',
+                smsApplicationSid: number.smsApplicationSid ?? '',
             };
             return from(ref.set(original));
         }),
@@ -547,6 +558,7 @@ function configureNumber(
             voiceUrl: '',
             statusCallback: webhookUrl(STATUS_CALLBACK_PATH),
             statusCallbackMethod: 'POST',
+            smsApplicationSid: '',
             smsUrl: webhookUrl(INCOMING_MESSAGE_PATH),
             smsMethod: 'POST',
         }))),
@@ -620,6 +632,8 @@ export function configureSelectedNumbers(
                         // sender's inbound webhook points at us too.
                         const isCurrent = number.voiceApplicationSid === incomingAppSid &&
                             number.smsUrl === webhookUrl(INCOMING_MESSAGE_PATH) &&
+                            // A leftover SMS TwiML App makes Twilio ignore smsUrl.
+                            !number.smsApplicationSid &&
                             (!whatsappSender || whatsappSender.webhook?.callback_url === webhookUrl(INCOMING_MESSAGE_PATH));
                         const shouldBeConfigured = selected.has(number.sid);
                         if (shouldBeConfigured && !isCurrent) {
