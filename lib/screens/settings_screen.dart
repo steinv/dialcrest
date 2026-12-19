@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show setEquals;
 import 'package:flutter/material.dart';
 import 'package:in_app_purchase/in_app_purchase.dart';
 import 'package:intl/intl.dart';
@@ -37,7 +38,20 @@ class SettingsScreenState extends State<SettingsScreen> {
   String? _error;
   String? _selectedNumber;
   bool _isSwitching = false;
-  Set<String> _pendingConfigureSids = {};
+  /// The incoming set the user has asked for (via the checkboxes) but that the
+  /// server hasn't confirmed yet; null when nothing is outstanding. Toggles
+  /// always edit this — never the last confirmed state — so a second toggle
+  /// while the first is in flight builds on it instead of undoing it.
+  Set<String>? _desiredConfiguredSids;
+
+  /// Whether [_flushDesiredConfiguration] is running; further toggles only
+  /// update [_desiredConfiguredSids] and the running loop picks them up.
+  bool _isFlushingConfiguration = false;
+
+  /// Tail of this screen's configureNumbers calls. Each call sends the whole
+  /// list ("exactly these ring the app, restore the rest"), so two in flight
+  /// at once can finish in either order — they must run one after another.
+  Future<void> _configureQueue = Future.value();
   bool _vacationMode = false;
   bool _isTogglingVacationMode = false;
   /// When false (the default), Settings shows a single dropdown that sets one
@@ -67,6 +81,22 @@ class SettingsScreenState extends State<SettingsScreen> {
       )
       .map((number) => number.sid)
       .toSet();
+
+  /// Numbers whose requested incoming state differs from the confirmed one:
+  /// shown with a spinner and not toggleable until the server confirms.
+  Set<String> get _pendingConfigureSids {
+    final desired = _desiredConfiguredSids;
+    if (desired == null) return const {};
+    final confirmed = _configuredSids;
+    return {...desired.difference(confirmed), ...confirmed.difference(desired)};
+  }
+
+  /// Runs [op] after every configureNumbers call queued before it has settled.
+  Future<void> _serializedConfigure(Future<void> Function() op) {
+    final result = _configureQueue.then((_) => op());
+    _configureQueue = result.then((_) {}, onError: (_) {});
+    return result;
+  }
 
   @override
   void initState() {
@@ -174,52 +204,52 @@ class SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
-  /// Toggles whether [number] rings this app, applying the change server-side
-  /// (which snapshots/restores that number's webhook config) and updating the
-  /// local checkbox state on success.
-  Future<void> _toggleConfigured(
-    IncomingPhoneNumbers number,
-    bool configure,
-  ) async {
+  /// Toggles whether [number] rings this app. Records the change in
+  /// [_desiredConfiguredSids] and lets [_flushDesiredConfiguration] apply it
+  /// server-side (which snapshots/restores each number's webhook config).
+  void _toggleConfigured(IncomingPhoneNumbers number, bool configure) {
     if (_pendingConfigureSids.contains(number.sid) || _incomingAppSid == null)
       return;
 
-    final desired = _configuredSids;
+    final desired = {...(_desiredConfiguredSids ?? _configuredSids)};
     if (configure) {
       desired.add(number.sid);
     } else {
       desired.remove(number.sid);
     }
+    setState(() => _desiredConfiguredSids = desired);
+    if (!_isFlushingConfiguration) _flushDesiredConfiguration();
+  }
 
-    setState(
-      () => _pendingConfigureSids = {..._pendingConfigureSids, number.sid},
-    );
+  /// Sends [_desiredConfiguredSids] to the server until the confirmed state
+  /// matches it — one call at a time, each with the latest requested set, so
+  /// quick successive toggles all end up applied. On failure the request is
+  /// dropped and the checkboxes fall back to the last confirmed state.
+  Future<void> _flushDesiredConfiguration() async {
+    _isFlushingConfiguration = true;
     try {
-      await widget.twilioService.configureNumbers(desired.toList());
-      if (!mounted) return;
-      setState(() {
-        _numbers = _numbers
-            .map(
-              (n) => n.sid == number.sid
-                  ? IncomingPhoneNumbers(
-                      n.capabilities,
-                      n.phone_number,
-                      n.status,
-                      n.sid,
-                      configure ? _incomingAppSid : '',
-                    )
-                  : n,
-            )
-            .toList();
-        _pendingConfigureSids = {..._pendingConfigureSids}..remove(number.sid);
-      });
+      while (mounted) {
+        final target = _desiredConfiguredSids;
+        if (target == null) return;
+        if (setEquals(target, _configuredSids)) {
+          setState(() => _desiredConfiguredSids = null);
+          return;
+        }
+        final sent = {...target};
+        await _serializedConfigure(
+          () => widget.twilioService.configureNumbers(sent.toList()),
+        );
+        if (!mounted) return;
+        setState(() {
+          _numbers = _withConfiguredSids(sent);
+          if (setEquals(_desiredConfiguredSids, sent)) {
+            _desiredConfiguredSids = null;
+          }
+        });
+      }
     } catch (e) {
       if (!mounted) return;
-      setState(
-        () =>
-            _pendingConfigureSids = {..._pendingConfigureSids}
-              ..remove(number.sid),
-      );
+      setState(() => _desiredConfiguredSids = null);
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
@@ -228,6 +258,8 @@ class SettingsScreenState extends State<SettingsScreen> {
           ),
         ),
       );
+    } finally {
+      _isFlushingConfiguration = false;
     }
   }
 
@@ -300,10 +332,17 @@ class SettingsScreenState extends State<SettingsScreen> {
     String sid, {
     required bool setOutgoing,
   }) async {
-    setState(() => _isSwitching = true);
+    // Supersedes any outstanding checkbox request: the running flush stops
+    // after its in-flight call, and this one is queued behind it.
+    setState(() {
+      _isSwitching = true;
+      _desiredConfiguredSids = null;
+    });
     try {
       if (setOutgoing) await widget.twilioService.setCurrentPhoneNumber(number);
-      await widget.twilioService.configureNumbers([sid]);
+      await _serializedConfigure(
+        () => widget.twilioService.configureNumbers([sid]),
+      );
       if (!mounted) return;
       setState(() {
         _selectedNumber = number;
