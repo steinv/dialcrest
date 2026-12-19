@@ -354,16 +354,39 @@ class TwilioService {
     this.entitlementRecovery,
   }) : _storageService = storageService {
     _initializeClient();
-    _tokenRefreshSubscription = FirebaseMessaging.instance.onTokenRefresh.listen((_) {
-      _registerVoice();
-      _registerMessagingDevice();
-    });
+    _tokenRefreshSubscription = FirebaseMessaging.instance.onTokenRefresh.listen((_) => _onPushTokenRotated());
+    // On Android the app's own DialcrestFirebaseMessagingService is the only FCM
+    // receiver, so firebase_messaging's service — and with it onTokenRefresh above —
+    // never runs there. Its onNewToken hands the rotation to twilio_voice, which
+    // reports it to Dart as a DEVICETOKEN event; without re-registering here the
+    // backend keeps the stale token, drops this device's record on the next SMS
+    // push, and the device stops ringing until the app is reopened. (On iOS that
+    // event carries the PushKit token, which setTokens already handles.)
+    if (Platform.isAndroid) {
+      TwilioVoicePlatform.instance.setOnDeviceTokenChanged(_onDeviceTokenChanged);
+    }
     _initializeIncomingMessageHandling();
+  }
+
+  void _onDeviceTokenChanged(String _) => _onPushTokenRotated();
+
+  /// Re-registers this device's rotated FCM token with Twilio Voice (via a
+  /// fresh setTokens) and with the backend's device record.
+  void _onPushTokenRotated() {
+    _registerVoice();
+    _registerMessagingDevice();
   }
 
   void dispose() {
     _tokenRefreshSubscription?.cancel();
     _onMessageSubscription?.cancel();
+    // Only clear the hook if it's still ours: a TwilioService created for a new
+    // login may already have installed its own.
+    final platform = TwilioVoicePlatform.instance;
+    // (Tear-offs of the same instance method compare equal.)
+    if (platform.deviceTokenChanged == _onDeviceTokenChanged) {
+      platform.setOnDeviceTokenChanged((_) {});
+    }
   }
 
   /// Sets up everything needed to notify the user of an incoming text: asks
