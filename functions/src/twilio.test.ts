@@ -728,6 +728,16 @@ describe('verifyTwilioCredentials', () => {
         expect(dbTree().twilio[SID].secret.authToken).toBe(AUTH_TOKEN);
     });
 
+    it('treats a corrupted (non-string) stored token as absent and heals it once Twilio confirms', async () => {
+        await admin.database().ref(`/twilio/${SID}/secret`).set({ authToken: { createdAt: 1 }, previousAuthToken: 'older' });
+        const client = fakeTwilioClient();
+        twilioFactory().mockReturnValue(client);
+        await expect(verifyTwilioCredentials(SID, AUTH_TOKEN)).resolves.toBeUndefined();
+        expect(client.accountFetch).toHaveBeenCalled();
+        expect(dbTree().twilio[SID].secret.authToken).toBe(AUTH_TOKEN);
+        expect(dbTree().twilio[SID].secret.previousAuthToken).toBe('older');
+    });
+
     it('rejects missing credentials outright', async () => {
         await expect(verifyTwilioCredentials(SID, '')).rejects.toBeInstanceOf(InvalidTwilioCredentialsError);
         expect(twilioFactory()).not.toHaveBeenCalled();

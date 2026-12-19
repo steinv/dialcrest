@@ -121,8 +121,10 @@ export async function verifyTwilioCredentials(accountSid: string, authToken: str
     }
     // Only the LATEST stored token proves ownership without a round-trip; the
     // previous one is kept for webhook signatures only and may since be revoked.
+    // A non-string stored value (a corrupted node) counts as nothing stored: the
+    // Twilio check below then runs and storeVerifiedAuthToken overwrites it.
     const stored = (await readStoredAuthTokens(accountSid)).authToken;
-    if (stored && tokensEqual(stored, authToken)) return;
+    if (typeof stored === 'string' && stored !== '' && tokensEqual(stored, authToken)) return;
     try {
         await twilio(accountSid, authToken).api.v2010.accounts(accountSid).fetch();
     } catch (error) {
@@ -144,7 +146,8 @@ export async function verifyTwilioCredentials(accountSid: string, authToken: str
 async function storeVerifiedAuthToken(accountSid: string, authToken: string): Promise<void> {
     const result = await admin.database().ref(dbPaths.secret(accountSid)).transaction((current: StoredAuthTokens | null) => {
         if (current?.authToken === authToken) return current;
-        return { ...(current ?? {}), authToken, previousAuthToken: current?.authToken ?? current?.previousAuthToken ?? null };
+        const asToken = (value: unknown) => (typeof value === 'string' && value !== '' ? value : null);
+        return { ...(current ?? {}), authToken, previousAuthToken: asToken(current?.authToken) ?? asToken(current?.previousAuthToken) };
     });
     const secret = { ...(result?.snapshot?.val() ?? { authToken }) } as StoredAuthTokens;
     authTokenCache.set(accountSid, { secret, expires: Date.now() + AUTH_TOKEN_CACHE_TTL_MS });

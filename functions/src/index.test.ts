@@ -110,6 +110,25 @@ describe('twilioRegister', () => {
         );
     });
 
+    it('writes nothing and provisions nothing when the Auth Token is not valid for the account', async () => {
+        const { InvalidTwilioCredentialsError } = twilioMocks();
+        twilioMocks().verifyTwilioCredentials.mockRejectedValueOnce(new InvalidTwilioCredentialsError('AC1'));
+        await expect(functions.twilioRegister.run({ data: { accountSid: 'AC1', authToken: 'guessed' } }))
+            .rejects.toMatchObject({ code: 'permission-denied', message: 'invalid-twilio-credentials' });
+        expect(dbTree()?.twilio?.AC1).toBeUndefined();
+        expect(twilioMocks().createOrUpdatePushCredentials).not.toHaveBeenCalled();
+        expect(twilioMocks().rememberAuthToken).not.toHaveBeenCalled();
+    });
+
+    it('cannot write under another tenant\'s nodes via a path-shaped accountSid', async () => {
+        const { InvalidTwilioCredentialsError } = twilioMocks();
+        twilioMocks().verifyTwilioCredentials.mockRejectedValueOnce(new InvalidTwilioCredentialsError('x'));
+        await grantOverride('AC1', 123456789);
+        await expect(functions.twilioRegister.run({ data: { accountSid: 'AC1/licenseOverride', authToken: 'tok' } }))
+            .rejects.toMatchObject({ code: 'permission-denied' });
+        expect(dbTree().twilio.AC1.licenseOverride).toBe(123456789);
+    });
+
     it('never touches an existing license override on re-registration', async () => {
         await grantOverride('AC1', 123456789);
         await functions.twilioRegister.run({ data: { accountSid: 'AC1', authToken: 'tok' } });
@@ -188,8 +207,8 @@ describe('twilioAccessToken (subscription gating)', () => {
 describe('twilioAccessToken (credentials + per-device registry)', () => {
     it('refuses with permission-denied, minting nothing, when the Auth Token is not valid for the account', async () => {
         const { InvalidTwilioCredentialsError } = twilioMocks();
-        twilioMocks().verifyTwilioCredentials.mockRejectedValueOnce(new InvalidTwilioCredentialsError('AC1'));
         await functions.twilioRegister.run({ data: { accountSid: 'AC1', authToken: 'tok' } });
+        twilioMocks().verifyTwilioCredentials.mockRejectedValueOnce(new InvalidTwilioCredentialsError('AC1'));
         await expect(functions.twilioAccessToken.run({ auth: DEVICE, data: { accountSid: 'AC1', authToken: 'guessed', callerId: 'x' } }))
             .rejects.toMatchObject({ code: 'permission-denied', message: 'invalid-twilio-credentials' });
         expect(twilioMocks().accessToken).not.toHaveBeenCalled();

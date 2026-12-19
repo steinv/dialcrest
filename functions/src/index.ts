@@ -101,8 +101,13 @@ exports.twilioRegister = onCall({ enforceAppCheck: true, region: REGION, cors: t
         const { androidFcmSecret, iosApnPrivateKey } = pushSecrets();
         const accountSid = req.data['accountSid'];
         const authToken = req.data['authToken'];
+        // Credentials first: nothing may be written for an accountSid the caller
+        // hasn't proven (and whose format hasn't been checked) — a SID like
+        // "AC…/secret/authToken" would otherwise let ensureAccountCreated write
+        // under another tenant's nodes.
         return lastValueFrom(
-            ensureAccountCreated(accountSid).pipe(
+            requireTwilioCredentials(accountSid, authToken).pipe(
+                switchMap(() => ensureAccountCreated(accountSid)),
                 switchMap(() => createOrUpdatePushCredentials(
                     accountSid, authToken, iosApnCertificate.value(), iosApnPrivateKey, androidFcmSecret,
                 )),
