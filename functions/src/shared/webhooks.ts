@@ -106,6 +106,13 @@ export interface DeviceRecord {
     subscription?: string | null;
     /** FCM registration token for incoming-SMS pushes. */
     fcmToken?: string | null;
+    /**
+     * True while this device is in vacation mode: it gets no incoming-SMS
+     * pushes. Kept server-side because on iOS the push is an alert the OS shows
+     * by itself — the app can no longer suppress it. Set by
+     * twilioRegisterMessagingDevice; older apps never send it.
+     */
+    muted?: boolean;
     /** Last time this device checked in (token mint / messaging registration). */
     lastSeen?: number;
 }
@@ -201,7 +208,7 @@ export function incomingMessageTargets(
 ): MessagingTarget[] {
     const targets = new Map<string, MessagingTarget>();
     for (const { uid, record } of entitled) {
-        if (record.fcmToken) targets.set(record.fcmToken, { fcmToken: record.fcmToken, removePath: dbPaths.device(accountSid, uid) });
+        if (record.fcmToken && record.muted !== true) targets.set(record.fcmToken, { fcmToken: record.fcmToken, removePath: dbPaths.device(accountSid, uid) });
     }
     if (overrideLive(licenseOverride, now)) {
         for (const fcmToken of Object.keys(legacyTokens ?? {})) {
@@ -254,13 +261,34 @@ export function emptyMessagingTwiml(): string {
 }
 
 /**
- * Data payload of the silent push sent to each of a tenant's devices for an
- * inbound SMS/MMS. accountSid rides along so a device in vacation mode can
- * recognize its own tenant and skip displaying the notification. The sender
- * travels as `sender`: FCM rejects `from` as a reserved data key.
+ * Data payload of the push sent to each of a tenant's devices for an inbound
+ * SMS/MMS. accountSid rides along so a device in vacation mode can recognize its
+ * own tenant and skip displaying the notification (Android, and older iOS apps).
+ * The sender travels as `sender`: FCM rejects `from` as a reserved data key.
  */
 export function incomingMessagePushData({ from, ...fields }: {
     accountSid: string; from: string; to: string; body: string; messageSid: string;
 }): Record<string, string> {
     return { dialcrest_type: 'incoming_message', ...fields, sender: from };
+}
+
+/** Characters of the message text shown in the iOS alert; the full text also rides in the data payload, and APNs caps the whole push at 4 KB. */
+export const ALERT_BODY_MAX_CHARS = 500;
+
+/**
+ * The APNs part of an inbound-message push: an alert iOS shows by itself. A
+ * silent (content-available) push is only handed to the app when iOS feels like
+ * it — never once the user has swiped the app away, and throttled in Low Power
+ * Mode — so texts went unnotified. Title is the sender without its channel
+ * prefix (`whatsapp:`); thread-id groups a conversation's alerts. Android ignores
+ * this block and keeps the data-only path.
+ */
+export function incomingMessageApns({ from, body }: { from: string; body: string }) {
+    const title = from.replace(/^whatsapp:/, '');
+    const chars = Array.from(body);
+    const alertBody = chars.length > ALERT_BODY_MAX_CHARS ? `${chars.slice(0, ALERT_BODY_MAX_CHARS).join('')}…` : body;
+    return {
+        headers: { 'apns-priority': '10', 'apns-push-type': 'alert' },
+        payload: { aps: { 'alert': { title, body: alertBody }, 'sound': 'default', 'thread-id': from } },
+    };
 }

@@ -22,6 +22,7 @@ import {
     entitledDevices,
     incomingCallIdentities,
     incomingCallTwiml,
+    incomingMessageApns,
     incomingMessagePushData,
     incomingMessageTargets,
     outgoingCallTwiml,
@@ -891,8 +892,9 @@ export async function callbackCallStatusChanges(request: Request, response: expr
  * Conversations/Notify push-credential system, which is Voice-specific (see
  * the TODO on createOrUpdatePushCredentials). accountSid rides along in the
  * payload so a device in vacation mode can recognize its own tenant and skip
- * displaying the notification (still delivered — vacation mode never touches
- * this registration/fan-out, only client-side display). No reply is sent
+ * displaying the notification; current apps also report vacation mode as the
+ * device record's `muted`, which leaves the device out of the fan-out (needed on
+ * iOS, where the push is an alert the OS shows by itself). No reply is sent
  * back to the sender, so the response is an empty MessagingResponse.
  */
 export async function callbackIncomingMessage(request: Request, response: express.Response) {
@@ -915,7 +917,7 @@ export async function callbackIncomingMessage(request: Request, response: expres
             token: fcmToken,
             data: incomingMessagePushData({ accountSid, from, to, body, messageSid }),
             android: { priority: 'high' },
-            apns: { headers: { 'apns-priority': '10' }, payload: { aps: { 'content-available': 1 } } },
+            apns: incomingMessageApns({ from, body }),
         })));
 
         // Drop targets FCM reports as unregistered (uninstalled app / stale token) —
@@ -941,9 +943,10 @@ export async function callbackIncomingMessage(request: Request, response: expres
  * notifications to it — but only while this device's user is entitled (see
  * entitledDevices). Every entitled device sharing the account gets notified.
  */
-export function registerMessagingDevice(accountSid: string, uid: string, fcmToken: string): Observable<void> {
+export function registerMessagingDevice(accountSid: string, uid: string, fcmToken: string, muted?: boolean): Observable<void> {
     return forkJoin([
-        checkInDevice(accountSid, uid, { fcmToken }),
+        // `muted` only when the app sent it: older apps don't, and must not unmute a device.
+        checkInDevice(accountSid, uid, muted === undefined ? { fcmToken } : { fcmToken, muted }),
         // Migrated off the legacy registry, which would otherwise push to this token unconditionally while the license override is live.
         from(admin.database().ref(dbPaths.messagingToken(accountSid, fcmToken)).remove()),
     ]).pipe(map(() => undefined));

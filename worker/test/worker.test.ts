@@ -125,7 +125,7 @@ const PAID = 'subscriptions/apple/orig1';
 /** Seeds the line: license override, per-device registry, subscription record expiries, legacy SMS tokens. */
 function seedLine(opts: {
     licenseOverride?: number;
-    devices?: Record<string, { subscription?: string | null; fcmToken?: string; lastSeen?: number }>;
+    devices?: Record<string, { subscription?: string | null; fcmToken?: string; muted?: boolean; lastSeen?: number }>;
     subscriptions?: Record<string, number>;
     legacyTokens?: Record<string, boolean>;
 }) {
@@ -207,8 +207,17 @@ describe('twilioIncomingMessage (notifies entitled devices only)', () => {
         });
         expect(google.fcmSent[0].message).toMatchObject({
             android: { priority: 'HIGH' },
-            apns: { headers: { 'apns-priority': '10' }, payload: { aps: { 'content-available': 1 } } },
+            apns: {
+                headers: { 'apns-priority': '10', 'apns-push-type': 'alert' },
+                payload: { aps: { alert: { title: '+321', body: 'hi & bye' }, sound: 'default', 'thread-id': '+321' } },
+            },
         });
+    });
+
+    it('skips a device in vacation mode (muted)', async () => {
+        seedLine({ licenseOverride: Date.now() + DAY, devices: { away: { fcmToken: 'tok:away', muted: true }, home: { fcmToken: 'tok:home' } } });
+        await worker.fetch(post('twilioIncomingMessage', sms), env());
+        expect(google.fcmSent.map((m) => m.token)).toEqual(['tok:home']);
     });
 
     it('without an override notifies only the subscribed user (not the co-user, not legacy registrations)', async () => {

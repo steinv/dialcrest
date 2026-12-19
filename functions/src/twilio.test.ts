@@ -465,7 +465,7 @@ const DAY = 24 * 60 * 60 * 1000;
 /** Seeds the per-device registry and (optionally) the line's license override and subscription records. */
 async function seedLine(opts: {
     licenseOverride?: number;
-    devices?: Record<string, { subscription?: string | null; fcmToken?: string; lastSeen?: number }>;
+    devices?: Record<string, { subscription?: string | null; fcmToken?: string; muted?: boolean; lastSeen?: number }>;
     subscriptions?: Record<string, number>; // record path → expiresAt
     legacyTokens?: string[];
 }) {
@@ -602,6 +602,21 @@ describe('callbackIncomingMessage notifies entitled devices only', () => {
     it('pushes a token registered under two device records only once', async () => {
         await seedLine({ licenseOverride: Date.now() + DAY, devices: { oldUid: { fcmToken: 'same' }, newUid: { fcmToken: 'same' } } });
         expect((await incomingSms()).tokens).toEqual(['same']);
+    });
+
+    it('sends an alert to iOS (the OS shows it even with the app swiped away) and data-only to Android', async () => {
+        await seedLine({ licenseOverride: Date.now() + DAY, devices: { devA: { fcmToken: 'fcmA' } } });
+        await incomingSms();
+        expect(sendMock.mock.calls[0][0]).toMatchObject({
+            android: { priority: 'high' },
+            apns: { headers: { 'apns-push-type': 'alert' }, payload: { aps: { alert: { title: '+321', body: 'hi' } } } },
+        });
+        expect(sendMock.mock.calls[0][0].apns.payload.aps['content-available']).toBeUndefined();
+    });
+
+    it('skips a device in vacation mode (muted)', async () => {
+        await seedLine({ licenseOverride: Date.now() + DAY, devices: { away: { fcmToken: 'fcmAway', muted: true }, home: { fcmToken: 'fcmHome' } } });
+        expect((await incomingSms()).tokens).toEqual(['fcmHome']);
     });
 
     it('deletes the record of a device whose token FCM reports as unregistered (its install is gone)', async () => {

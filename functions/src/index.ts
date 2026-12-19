@@ -302,9 +302,11 @@ exports.twilioRegisterMessagingDevice = onCall({ enforceAppCheck: true, region: 
         if (typeof fcmToken !== 'string' || !FCM_TOKEN.test(fcmToken)) {
             throw new HttpsError('invalid-argument', 'invalid-fcm-token');
         }
+        // Vacation mode: no incoming-SMS pushes for this device. Absent from older apps.
+        const muted = typeof req.data['muted'] === 'boolean' ? req.data['muted'] : undefined;
         const uid = requireDeviceUid(req.auth?.uid);
         return lastValueFrom(requireTwilioCredentials(accountSid, req.data['authToken']).pipe(
-            switchMap(() => registerMessagingDevice(accountSid, uid, fcmToken)),
+            switchMap(() => registerMessagingDevice(accountSid, uid, fcmToken, muted)),
         ));
     }
 );

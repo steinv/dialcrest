@@ -29,13 +29,16 @@ import 'services/contacts_service.dart';
 /// This only actually fires on iOS: on Android, incoming-message pushes are
 /// claimed and handled natively by IncomingMessageFcmHandler.kt before they'd
 /// ever reach Dart (see TwilioService.onIncomingMessage's doc comment for
-/// why). The backend sends a silent/data-only push (no top-level
-/// `notification` field), so — unlike a normal remote notification — iOS
-/// won't auto-display anything here on its own; this builds the notification
-/// from `message.data` explicitly.
+/// why). The backend now sends iOS an alert push that iOS displays by itself
+/// (incomingMessageApns in functions/src/shared/webhooks.ts), which doesn't
+/// wake this handler. It stays for silent/data-only pushes from a backend that
+/// predates that — iOS shows nothing for those on its own, so this builds the
+/// notification from `message.data` explicitly.
 @pragma('vm:entry-point')
 Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
   if (message.data['dialcrest_type'] != 'incoming_message') return;
+  // An alert push is already on screen: showing it again would duplicate it.
+  if (message.notification != null) return;
 
   // Fresh isolate, no TwilioService instance around to ask — read this
   // device's vacation-mode flag for the message's tenant directly. Mirrors

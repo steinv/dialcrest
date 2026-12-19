@@ -5,6 +5,7 @@ import {
     entitledDevices,
     incomingCallIdentities,
     incomingCallTwiml,
+    incomingMessageApns,
     incomingMessageTargets,
     outgoingCallTwiml,
     subscriptionsToCheck,
@@ -105,5 +106,28 @@ describe('per-device entitlement rules', () => {
         const entitled = entitledDevices(devices, NOW - 1, { [PAID]: NOW + 1 }, NOW);
         expect(incomingMessageTargets('AC1', entitled, { fcmOld: true }, NOW - 1, NOW).map((t) => t.fcmToken)).toEqual(['fcmPay']);
         expect(incomingMessageTargets('AC1', entitled, { fcmOld: true }, NOW + 1, NOW).map((t) => t.fcmToken)).toEqual(['fcmPay', 'fcmOld']);
+    });
+
+    it('skips a muted (vacation-mode) device', () => {
+        const entitled = [
+            { uid: 'away', record: { fcmToken: 'fcmAway', muted: true, lastSeen: NOW } },
+            { uid: 'home', record: { fcmToken: 'fcmHome', muted: false, lastSeen: NOW } },
+        ];
+        expect(incomingMessageTargets('AC1', entitled, null, NOW - 1, NOW).map((t) => t.fcmToken)).toEqual(['fcmHome']);
+    });
+});
+
+describe('incomingMessageApns', () => {
+    it('is an alert titled with the sender, without its channel prefix', () => {
+        expect(incomingMessageApns({ from: 'whatsapp:+32470', body: 'hi' })).toEqual({
+            headers: { 'apns-priority': '10', 'apns-push-type': 'alert' },
+            payload: { aps: { alert: { title: '+32470', body: 'hi' }, sound: 'default', 'thread-id': 'whatsapp:+32470' } },
+        });
+    });
+
+    it('truncates a long text (whole characters) to keep the push under the APNs size limit', () => {
+        const body = '😀'.repeat(600);
+        const alertBody = incomingMessageApns({ from: '+32', body }).payload.aps.alert.body;
+        expect(alertBody).toBe(`${'😀'.repeat(500)}…`);
     });
 });

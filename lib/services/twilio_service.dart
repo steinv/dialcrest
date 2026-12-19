@@ -301,14 +301,16 @@ class TwilioService {
   static const _incomingMessageChannel =
       MethodChannel('be.peblet.twilio_phone/incoming_message');
 
-  /// iOS only in practice: shows/detects taps on the local notification built
-  /// from the silent/data-only FCM push while backgrounded/terminated (see
-  /// _firebaseMessagingBackgroundHandler in main.dart). Unused on Android,
-  /// where IncomingMessageFcmHandler.kt shows a native notification instead.
+  /// iOS only in practice: detects taps on the local notification
+  /// _firebaseMessagingBackgroundHandler (main.dart) builds from a silent push —
+  /// only sent by a backend that predates the alert push (incomingMessageApns).
+  /// Unused on Android, where IncomingMessageFcmHandler.kt shows a native
+  /// notification instead.
   final FlutterLocalNotificationsPlugin _localNotifications =
       FlutterLocalNotificationsPlugin();
 
   StreamSubscription<RemoteMessage>? _onMessageSubscription;
+  StreamSubscription<RemoteMessage>? _onMessageOpenedAppSubscription;
 
   /// How long a completed twilioRegister run stays valid before being redone.
   /// Registration is idempotent server-side, but re-running it walks every
@@ -380,6 +382,7 @@ class TwilioService {
   void dispose() {
     _tokenRefreshSubscription?.cancel();
     _onMessageSubscription?.cancel();
+    _onMessageOpenedAppSubscription?.cancel();
     // Only clear the hook if it's still ours: a TwilioService created for a new
     // login may already have installed its own.
     final platform = TwilioVoicePlatform.instance;
@@ -441,6 +444,14 @@ class TwilioService {
         final openCallHistory = await _incomingMessageChannel
             .invokeMethod<bool>('getInitialOpenCallHistory');
         if (openCallHistory == true) onOpenCallHistory?.call();
+
+        // The incoming-message push is an alert iOS shows by itself (see
+        // incomingMessageApns in functions/src/shared/webhooks.ts); its taps
+        // arrive through firebase_messaging, not flutter_local_notifications.
+        _onMessageOpenedAppSubscription =
+            FirebaseMessaging.onMessageOpenedApp.listen(_handleRemoteMessageTap);
+        final initialMessage = await FirebaseMessaging.instance.getInitialMessage();
+        if (initialMessage != null) _handleRemoteMessageTap(initialMessage);
       }
     } catch (e, stackTrace) {
       debugPrint('Error initializing notification-tap handling: $e');
@@ -461,6 +472,14 @@ class TwilioService {
       debugPrint('Error initializing incoming-message handling: $e');
       debugPrintStack(stackTrace: stackTrace);
     }
+  }
+
+  /// iOS: a tap on an incoming-message alert opens its conversation.
+  void _handleRemoteMessageTap(RemoteMessage message) {
+    if (message.data['dialcrest_type'] != 'incoming_message') return;
+    final from = message.data['sender'];
+    if (from == null || from.isEmpty) return;
+    onOpenConversation?.call(from, message.data['body'] ?? '');
   }
 
   void _handleForegroundMessage(RemoteMessage message) {
@@ -530,6 +549,10 @@ class TwilioService {
         // Auth Token it can verify (pushes carry the message text).
         'authToken': authToken,
         'fcmToken': token,
+        // Vacation mode: the backend leaves this device out of incoming-SMS
+        // pushes. Needed on iOS, where the push is an alert the OS shows by
+        // itself, so the app can't suppress it locally.
+        'muted': isVacationMode,
       });
     } catch (e) {
       debugPrint('Error registering messaging device: $e');
@@ -858,6 +881,9 @@ class TwilioService {
   /// opened). Outgoing calls and texts from this device are unaffected too.
   Future<void> setVacationMode(bool vacationMode) async {
     await _storageService.setVacationMode(accountSid, vacationMode);
+    // Tell the backend (muted), which stops or resumes this device's
+    // incoming-SMS pushes. Best-effort: offline, the next launch re-syncs it.
+    await _registerMessagingDevice();
     if (vacationMode) {
       try {
         final accessToken = await _accessToken();

@@ -310,7 +310,14 @@ describe('twilioRegisterMessagingDevice', () => {
     it('registers the device once the Auth Token is verified for the account', async () => {
         await functions.twilioRegisterMessagingDevice.run({ auth: DEVICE, data: { accountSid: 'AC1', authToken: 'tok', fcmToken: FCM } });
         expect(twilioMocks().verifyTwilioCredentials).toHaveBeenCalledWith('AC1', 'tok');
-        expect(twilioMocks().registerMessagingDevice).toHaveBeenCalledWith('AC1', 'device1', FCM);
+        expect(twilioMocks().registerMessagingDevice).toHaveBeenCalledWith('AC1', 'device1', FCM, undefined);
+    });
+
+    it('passes vacation mode on as muted, ignoring a non-boolean value', async () => {
+        await functions.twilioRegisterMessagingDevice.run({ auth: DEVICE, data: { accountSid: 'AC1', authToken: 'tok', fcmToken: FCM, muted: true } });
+        expect(twilioMocks().registerMessagingDevice).toHaveBeenLastCalledWith('AC1', 'device1', FCM, true);
+        await functions.twilioRegisterMessagingDevice.run({ auth: DEVICE, data: { accountSid: 'AC1', authToken: 'tok', fcmToken: FCM, muted: 'yes' } });
+        expect(twilioMocks().registerMessagingDevice).toHaveBeenLastCalledWith('AC1', 'device1', FCM, undefined);
     });
 
     it('refuses another tenant\'s AccountSid without its Auth Token (no SMS interception)', async () => {
