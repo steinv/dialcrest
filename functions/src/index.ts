@@ -215,9 +215,10 @@ exports.twilioAppleNotifications = onRequest(
             await lastValueFrom(handleAppleNotification(signedPayload, appleConfig()));
             res.status(200).send('ok');
         } catch (e) {
-            // 500 lets Apple retry a transient failure; handleAppleNotification
-            // already swallows per-transaction refresh errors, so this only
-            // fires on an unexpected/decoding failure.
+            // 500 lets Apple redeliver: handleAppleNotification rethrows only a
+            // transient refresh failure (Apple 5xx/429, network) and swallows
+            // permanent ones, so this fires for those and for unexpected
+            // decoding failures.
             console.error('Apple notification handler error', e);
             res.status(500).send('error');
         }
@@ -234,7 +235,10 @@ exports.twilioAppleNotifications = onRequest(
  * Play Console.
  */
 exports.onPlaySubscriptionNotification = onMessagePublished(
-    { topic: 'play-subscription-notifications', region: REGION, timeoutSeconds: 30, secrets: [twilioPebletSecret] },
+    // retry: a transient refresh failure (handleGoogleNotification rethrows only
+    // those) fails the invocation so Pub/Sub redelivers it, instead of acking a
+    // renewal or refund that never reached the record.
+    { topic: 'play-subscription-notifications', region: REGION, timeoutSeconds: 30, retry: true, secrets: [twilioPebletSecret] },
     (event) => {
         let message: unknown;
         try {

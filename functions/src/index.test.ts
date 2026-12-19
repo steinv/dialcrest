@@ -414,6 +414,13 @@ describe('twilioAppleNotifications webhook', () => {
         expect(dbTree().subscriptions.apple.orig1.expiresAt).toBe(12345);
     });
 
+    it('responds 500 (so Apple redelivers) when Apple\'s API fails transiently', async () => {
+        mockAppleFetch({ production: { status: 503 } });
+        const res = await post({ signedPayload: appleSignedJws(sandboxNotification()) });
+        expect(res.status).toHaveBeenCalledWith(500);
+        expect(dbTree()?.subscriptions).toBeUndefined();
+    });
+
     it('rejects an unsigned/forged notification with 401 before calling Apple or touching the DB', async () => {
         const fetchMock = mockAppleFetch({});
         const res = await post({ signedPayload: signedPayload(sandboxNotification()) });
@@ -460,6 +467,13 @@ describe('onPlaySubscriptionNotification', () => {
             data: { message: { json: { subscriptionNotification: { notificationType: 4, purchaseToken: 'tokA', subscriptionId: 'dialcrest' } } } },
         });
         expect(dbTree().subscriptions.google.tokA.expiresAt).toBe(54321);
+    });
+
+    it('fails the invocation on a transient Play API failure, so Pub/Sub redelivers it', async () => {
+        googleMocks().subscriptionsV2Get.mockRejectedValueOnce(Object.assign(new Error('backend error'), { code: 500 }));
+        await expect(functions.onPlaySubscriptionNotification.run({
+            data: { message: { json: { subscriptionNotification: { notificationType: 2, purchaseToken: 'tokA', subscriptionId: 'dialcrest' } } } },
+        })).rejects.toThrow('backend error');
     });
 
     it('does not throw when the Pub/Sub message body is not valid JSON', async () => {

@@ -6,7 +6,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { google } from 'googleapis';
 import { Environment, SignedDataVerifier, VerificationException, VerificationStatus } from '@apple/app-store-server-library';
-import { catchError, defer, from, map, Observable, of, switchMap } from 'rxjs';
+import { catchError, defer, from, map, Observable, of, OperatorFunction, switchMap, throwError } from 'rxjs';
 import admin from 'firebase-admin';
 
 /**
@@ -609,10 +609,57 @@ async function fetchAppleSubscriptionStatuses(originalTransactionId: string, con
         });
         if (response.ok) return response.json() as Promise<AppleSubscriptionStatusesResponse>;
         if (response.status !== 404) {
-            throw new Error(`Apple subscription status lookup failed: ${response.status} ${await response.text()}`);
+            throw new AppleApiError(response.status, `Apple subscription status lookup failed: ${response.status} ${await response.text()}`);
         }
     }
-    throw new Error(`Apple transaction ${originalTransactionId} not found in production or sandbox`);
+    throw new AppleApiError(404, `Apple transaction ${originalTransactionId} not found in production or sandbox`);
+}
+
+/** A non-success App Store Server API response; `status` lets callers tell transient failures apart. */
+export class AppleApiError extends Error {
+    constructor(readonly status: number, message: string) {
+        super(message);
+    }
+}
+
+/** Network-level error codes (Node/undici, gaxios) worth retrying. */
+const TRANSIENT_NETWORK_CODES = new Set([
+    'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN', 'EPIPE',
+    'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_SOCKET',
+]);
+
+/**
+ * Whether a store refresh failed in a way a later retry may fix: an HTTP 5xx,
+ * 408 or 429 from Apple/Google, or a network-level failure. Anything else (a
+ * 4xx such as an unknown transaction or token, or data we can't use) fails the
+ * same way every time, so redelivering it would only retry in vain.
+ */
+export function isTransientStoreError(error: unknown): boolean {
+    const e = error as { status?: unknown; code?: unknown; response?: { status?: unknown }; cause?: { code?: unknown } } | null;
+    const status = [e?.response?.status, e?.status, e?.code].find((v): v is number => typeof v === 'number');
+    if (status !== undefined) return status >= 500 || status === 408 || status === 429;
+    // Node's fetch rejects network failures with TypeError('fetch failed') and the cause's code.
+    if (error instanceof TypeError && error.message === 'fetch failed') return true;
+    const code = typeof e?.code === 'string' ? e.code : typeof e?.cause?.code === 'string' ? e.cause.code : undefined;
+    return code !== undefined && TRANSIENT_NETWORK_CODES.has(code);
+}
+
+/**
+ * Error handling shared by the store-notification handlers: a transient failure
+ * is rethrown so the store redelivers the notification (Apple on a 5xx, Pub/Sub
+ * via the trigger's retry) — dropping it would lose a renewal or refund for
+ * good. A permanent one is logged and swallowed, since a redelivery would fail
+ * the same way.
+ */
+function retryTransientRefreshFailure(label: string): OperatorFunction<void, void> {
+    return catchError((e: unknown) => {
+        if (isTransientStoreError(e)) {
+            console.error(`${label} refresh failed transiently; asking for redelivery`, e);
+            return throwError(() => e);
+        }
+        console.error(`${label} refresh failed permanently; dropping it`, e);
+        return of(undefined);
+    });
 }
 
 /**
@@ -882,10 +929,7 @@ export function handleAppleNotification(signedPayload: string, config: AppleConf
     const { originalTransactionId } = decodeAppleSignedPayload<AppleTransactionInfo>(signedTx);
     return refreshAppleByOriginalTransactionId(originalTransactionId, config).pipe(
         map(() => undefined),
-        catchError((e) => {
-            console.error(`Apple notification ${payload.notificationType} refresh failed`, e);
-            return of(undefined);
-        }),
+        retryTransientRefreshFailure(`Apple notification ${payload.notificationType}`),
     );
 }
 
@@ -1010,12 +1054,9 @@ export function handleGoogleNotification(
         console.log('Google RTDN carries no subscription purchase token (test or unrelated notification); ignoring');
         return of(undefined);
     }
-    return refreshGoogleByPurchaseToken(purchaseToken, packageName, serviceAccountJson).pipe(
+    return defer(() => refreshGoogleByPurchaseToken(purchaseToken, packageName, serviceAccountJson)).pipe(
         map(() => undefined),
-        catchError((e) => {
-            console.error('Google RTDN refresh failed', e);
-            return of(undefined);
-        }),
+        retryTransientRefreshFailure('Google RTDN'),
     );
 }
 
