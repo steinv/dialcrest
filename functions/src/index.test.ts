@@ -31,6 +31,10 @@ jest.mock('./twilio', () => ({
     registerMessagingDevice: jest.fn(() => require('rxjs').of(undefined)),
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     unregisterDevice: jest.fn(() => require('rxjs').of(undefined)),
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    unlinkTwilioAccount: jest.fn(() => require('rxjs').of(undefined)),
+    linkTwilioAccount: jest.fn(),
+    InvalidAccountSidError: class InvalidAccountSidError extends Error {},
     callbackIncomingCall: jest.fn(),
     callbackOutgoingCall: jest.fn(),
     callbackCallStatusChanges: jest.fn(),
@@ -301,6 +305,37 @@ describe('twilioUnregisterDevice', () => {
         await expect(functions.twilioUnregisterDevice.run({ auth: DEVICE, data: { accountSid } }))
             .rejects.toMatchObject({ code: 'invalid-argument' });
         expect(twilioMocks().unregisterDevice).not.toHaveBeenCalled();
+    });
+});
+
+describe('twilioUnlinkAccount', () => {
+    const SID = 'AC' + '0'.repeat(31) + '1';
+
+    it('removes the account from the caller\'s own claims, without needing the Auth Token', async () => {
+        await functions.twilioUnlinkAccount.run({ auth: DEVICE, data: { accountSid: SID } });
+        expect(twilioMocks().unlinkTwilioAccount).toHaveBeenCalledWith('device1', SID);
+        expect(twilioMocks().verifyTwilioCredentials).not.toHaveBeenCalled();
+    });
+
+    it('requires a signed-in device', async () => {
+        await expect(functions.twilioUnlinkAccount.run({ data: { accountSid: SID } }))
+            .rejects.toMatchObject({ code: 'unauthenticated' });
+        expect(twilioMocks().unlinkTwilioAccount).not.toHaveBeenCalled();
+    });
+
+    it.each([undefined, '', 'AC1', `${SID}|${SID}`])('rejects a malformed AccountSid %p', async (accountSid) => {
+        await expect(functions.twilioUnlinkAccount.run({ auth: DEVICE, data: { accountSid } }))
+            .rejects.toMatchObject({ code: 'invalid-argument' });
+        expect(twilioMocks().unlinkTwilioAccount).not.toHaveBeenCalled();
+    });
+});
+
+describe('twilioLinkAccount', () => {
+    it('maps a malformed AccountSid to invalid-argument', async () => {
+        const { InvalidAccountSidError } = twilioMocks();
+        twilioMocks().linkTwilioAccount.mockImplementationOnce(() => { throw new InvalidAccountSidError(); });
+        await expect(functions.twilioLinkAccount.run({ auth: DEVICE, data: { accountSid: 'AC1', authToken: 'tok' } }))
+            .rejects.toMatchObject({ code: 'invalid-argument' });
     });
 });
 

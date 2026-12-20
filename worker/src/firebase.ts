@@ -42,7 +42,7 @@ export type FcmResult = 'sent' | 'unregistered' | 'failed';
 /**
  * Sends an inbound-message push — the REST form of the message
  * callbackIncomingMessage sends through firebase-admin: data-only at high
- * priority on Android, `apns` (incomingMessageApns: an alert) on iOS.
+ * priority on Android, `apns` (incomingMessagePush: an alert, or silent for older apps) on iOS.
  * 'unregistered' means FCM no longer knows the token (uninstalled app / stale
  * token) and it should be dropped.
  */

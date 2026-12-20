@@ -101,12 +101,30 @@ function ref(path: string) {
 
 const database = () => ({ ref });
 
+/** Custom claims per uid — the slice of Auth this codebase uses. */
+let userClaims: Record<string, Record<string, unknown> | undefined> = {};
+
+const auth = () => ({
+    getUser: async (uid: string) => ({ uid, customClaims: userClaims[uid] }),
+    setCustomUserClaims: async (uid: string, claims: Record<string, unknown> | null) => {
+        userClaims[uid] = claims ?? undefined;
+    },
+});
+
 const admin = {
     initializeApp: () => undefined,
     database,
-    /** Test-only helper: wipes the fake tree between tests. */
+    auth,
+    /** Test-only helper: wipes the fake tree (and users' custom claims) between tests. */
     __resetDatabase: () => {
         store = {};
+        userClaims = {};
+    },
+    /** Test-only helper: a user's custom claims. */
+    __getUserClaims: (uid: string) => userClaims[uid],
+    /** Test-only helper: seed a user's custom claims. */
+    __setUserClaims: (uid: string, claims: Record<string, unknown> | undefined) => {
+        userClaims[uid] = claims;
     },
     /** Test-only helper: inspect the fake tree directly for assertions. */
     __getDatabaseTree: () => store,

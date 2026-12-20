@@ -25,6 +25,8 @@ import {
     registerMessagingDevice,
     unregisterDevice,
     linkTwilioAccount,
+    unlinkTwilioAccount,
+    InvalidAccountSidError,
     rememberAuthToken,
 } from './twilio';
 import {
@@ -341,6 +343,28 @@ exports.twilioLinkAccount = onCall({ enforceAppCheck: true, region: REGION, cors
     (req) => {
         const uid = req.auth?.uid;
         if (!uid) throw new HttpsError('unauthenticated', 'Must be signed in to link a Twilio account.');
-        return lastValueFrom(linkTwilioAccount(uid, req.data['accountSid'], req.data['authToken']));
+        try {
+            return lastValueFrom(linkTwilioAccount(uid, req.data['accountSid'], req.data['authToken']));
+        } catch (e) {
+            if (e instanceof InvalidAccountSidError) throw new HttpsError('invalid-argument', 'invalid-account-sid');
+            throw e;
+        }
+    }
+);
+
+/**
+ * Takes an account off the caller's account claims when the user removes it
+ * from the app (twilioLinkAccount adds accounts, it never replaces them). Needs
+ * no Auth Token: a caller can only ever narrow its OWN identity's access, and
+ * removing an account must work even after its token was rotated.
+ */
+exports.twilioUnlinkAccount = onCall({ enforceAppCheck: true, region: REGION, cors: true, timeoutSeconds: 30 },
+    (req) => {
+        const accountSid = req.data['accountSid'];
+        if (typeof accountSid !== 'string' || !ACCOUNT_SID.test(accountSid)) {
+            throw new HttpsError('invalid-argument', 'invalid-account-sid');
+        }
+        const uid = requireDeviceUid(req.auth?.uid);
+        return lastValueFrom(unlinkTwilioAccount(uid, accountSid));
     }
 );

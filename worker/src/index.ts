@@ -8,8 +8,7 @@ import {
     entitledDevices,
     incomingCallIdentities,
     incomingCallTwiml,
-    incomingMessageApns,
-    incomingMessagePushData,
+    incomingMessagePush,
     incomingMessageTargets,
     outgoingCallTwiml,
     subscriptionsToCheck,
@@ -150,17 +149,17 @@ async function incomingMessage(firebase: FirebaseConfig, accountSid: string, par
         rtdbGet<Record<string, unknown>>(firebase, dbPaths.messagingTokens(accountSid)),
     ]);
     const targets = incomingMessageTargets(accountSid, entitled, legacyTokens, licenseOverride, now);
-    const from = params.get('From') ?? '';
-    const body = params.get('Body') ?? '';
-    const data = incomingMessagePushData({
+    const fields = {
         accountSid,
-        from,
+        from: params.get('From') ?? '',
         to: params.get('To') ?? '',
-        body,
+        body: params.get('Body') ?? '',
         messageSid: params.get('MessageSid') ?? '',
-    });
-    const apns = incomingMessageApns({ from, body });
-    const results = await Promise.allSettled(targets.map(({ fcmToken }) => sendDataMessage(firebase, fcmToken, data, apns)));
+    };
+    const results = await Promise.allSettled(targets.map(({ fcmToken, alert }) => {
+        const { data, apns } = incomingMessagePush(fields, alert);
+        return sendDataMessage(firebase, fcmToken, data, apns);
+    }));
     await Promise.allSettled(results.map((result, i) => result.status === 'fulfilled' && result.value === 'unregistered' ?
         rtdbDelete(firebase, targets[i].removePath) :
         Promise.resolve()));

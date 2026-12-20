@@ -191,6 +191,12 @@ export function incomingCallIdentities(
 export interface MessagingTarget {
     fcmToken: string;
     removePath: string;
+    /**
+     * Whether iOS gets an alert push. Only for apps that report vacation mode
+     * server-side (their record has `muted`): older apps hide notifications in
+     * vacation mode on the device, which they can only do with the silent push.
+     */
+    alert: boolean;
 }
 
 /**
@@ -208,11 +214,13 @@ export function incomingMessageTargets(
 ): MessagingTarget[] {
     const targets = new Map<string, MessagingTarget>();
     for (const { uid, record } of entitled) {
-        if (record.fcmToken && record.muted !== true) targets.set(record.fcmToken, { fcmToken: record.fcmToken, removePath: dbPaths.device(accountSid, uid) });
+        if (record.fcmToken && record.muted !== true) {
+            targets.set(record.fcmToken, { fcmToken: record.fcmToken, removePath: dbPaths.device(accountSid, uid), alert: typeof record.muted === 'boolean' });
+        }
     }
     if (overrideLive(licenseOverride, now)) {
         for (const fcmToken of Object.keys(legacyTokens ?? {})) {
-            if (!targets.has(fcmToken)) targets.set(fcmToken, { fcmToken, removePath: dbPaths.messagingToken(accountSid, fcmToken) });
+            if (!targets.has(fcmToken)) targets.set(fcmToken, { fcmToken, removePath: dbPaths.messagingToken(accountSid, fcmToken), alert: false });
         }
     }
     return [...targets.values()];
@@ -289,6 +297,68 @@ export function incomingMessageApns({ from, body }: { from: string; body: string
     const alertBody = chars.length > ALERT_BODY_MAX_CHARS ? `${chars.slice(0, ALERT_BODY_MAX_CHARS).join('')}…` : body;
     return {
         headers: { 'apns-priority': '10', 'apns-push-type': 'alert' },
-        payload: { aps: { 'alert': { title, body: alertBody }, 'sound': 'default', 'thread-id': from } },
+        payload: { aps: { 'alert': { title, body: alertBody }, 'sound': 'default', 'thread-id': from } as Record<string, unknown> },
     };
+}
+
+/**
+ * The APNs part of an inbound-message push for apps that predate the alert push
+ * (see MessagingTarget.alert): silent, so the app decides whether to show it.
+ */
+export function incomingMessageSilentApns() {
+    return {
+        headers: { 'apns-priority': '10' } as Record<string, string>,
+        payload: { aps: { 'content-available': 1 } as Record<string, unknown> },
+    };
+}
+
+/**
+ * Bytes the data fields and the aps block may take together. APNs refuses a
+ * push over 4096 bytes (FCM refuses to send it), FCM adds a few keys of its own,
+ * and on iOS the data fields travel in the same payload.
+ */
+export const PUSH_PAYLOAD_BUDGET = 3800;
+
+const utf8 = new TextEncoder();
+
+/** [text] cut to [chars] whole characters, with an ellipsis if anything was cut. */
+function cut(text: string, chars: number): string {
+    const all = Array.from(text);
+    return all.length <= chars ? text : `${all.slice(0, chars).join('')}…`;
+}
+
+/** The largest n in 0..max with fits(n), given fits is true up to some n and false after. */
+function longestFitting(max: number, fits: (n: number) => boolean): number {
+    let lo = 0;
+    let hi = max;
+    while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2);
+        if (fits(mid)) lo = mid; else hi = mid - 1;
+    }
+    return lo;
+}
+
+/**
+ * The data and APNs parts of an inbound-message push, sized to fit
+ * PUSH_PAYLOAD_BUDGET in bytes (not characters: Greek or Cyrillic text takes two
+ * bytes a character, emoji four). The text in the data payload is shortened
+ * first, then the alert's. The app shows the full text from Twilio anyway.
+ */
+export function incomingMessagePush(
+    fields: { accountSid: string; from: string; to: string; body: string; messageSid: string },
+    alert: boolean,
+) {
+    const build = (dataChars: number, alertChars: number) => {
+        const data = incomingMessagePushData({ ...fields, body: cut(fields.body, dataChars) });
+        const apns = alert ? incomingMessageApns({ from: fields.from, body: cut(fields.body, alertChars) }) : incomingMessageSilentApns();
+        return { data, apns };
+    };
+    const fits = ({ data, apns }: ReturnType<typeof build>) =>
+        utf8.encode(JSON.stringify({ ...data, ...apns.payload })).length <= PUSH_PAYLOAD_BUDGET;
+    const length = Array.from(fields.body).length;
+    const alertChars = Math.min(length, ALERT_BODY_MAX_CHARS);
+    if (fits(build(length, alertChars))) return build(length, alertChars);
+    const dataChars = longestFitting(length, (n) => fits(build(n, alertChars)));
+    if (dataChars > 0 || fits(build(0, alertChars))) return build(dataChars, alertChars);
+    return build(0, longestFitting(alertChars, (n) => fits(build(0, n))));
 }

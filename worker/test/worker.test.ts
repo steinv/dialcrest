@@ -198,14 +198,17 @@ describe('twilioIncomingMessage (notifies entitled devices only)', () => {
     const sms = { AccountSid: SID, From: '+321', To: '+322', Body: 'hi & bye', MessageSid: 'SM1' };
 
     it('pushes the shared data payload to entitled devices and replies with an empty MessagingResponse', async () => {
-        seedLine({ licenseOverride: Date.now() + DAY, devices: { devA: { fcmToken: 'tok:A' } }, legacyTokens: { 'tok:B': true } });
+        seedLine({ licenseOverride: Date.now() + DAY, devices: { devA: { fcmToken: 'tok:A', muted: false } }, legacyTokens: { 'tok:B': true } });
         const res = await worker.fetch(post('twilioIncomingMessage', sms), env());
         expect(await res.text()).toBe('<?xml version="1.0" encoding="UTF-8"?><Response/>');
         expect(google.fcmSent.map((m) => m.token).sort()).toEqual(['tok:A', 'tok:B']);
-        expect(google.fcmSent[0].data).toEqual({
+        const sentA = google.fcmSent.find((m) => m.token === 'tok:A')!;
+        expect(sentA.data).toEqual({
             dialcrest_type: 'incoming_message', accountSid: SID, sender: '+321', to: '+322', body: 'hi & bye', messageSid: 'SM1',
         });
-        expect(google.fcmSent[0].message).toMatchObject({
+        // The legacy registration is an older app: it gets the silent push it can hide in vacation mode.
+        expect(google.fcmSent.find((m) => m.token === 'tok:B')!.message).toMatchObject({ apns: { payload: { aps: { 'content-available': 1 } } } });
+        expect(sentA.message).toMatchObject({
             android: { priority: 'HIGH' },
             apns: {
                 headers: { 'apns-priority': '10', 'apns-push-type': 'alert' },
