@@ -28,8 +28,7 @@ import 'services/contacts_service.dart';
 ///
 /// This only actually fires on iOS: on Android, incoming-message pushes are
 /// claimed and handled natively by IncomingMessageFcmHandler.kt before they'd
-/// ever reach Dart (see TwilioService.onIncomingMessage's doc comment for
-/// why). The backend now sends iOS an alert push that iOS displays by itself
+/// ever reach Dart (see AccountsService.onIncomingMessage's doc comment). The backend now sends iOS an alert push that iOS displays by itself
 /// (incomingMessageApns in functions/src/shared/webhooks.ts), which doesn't
 /// wake this handler. It stays for silent/data-only pushes from a backend that
 /// predates that — iOS shows nothing for those on its own, so this builds the
@@ -67,7 +66,8 @@ Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
     notificationDetails: const NotificationDetails(
       iOS: DarwinNotificationDetails(presentAlert: true, presentBadge: true, presentSound: true),
     ),
-    payload: jsonEncode({'from': from, 'body': body}),
+    // accountSid routes the tap to the right account (AccountsService).
+    payload: jsonEncode({'from': from, 'body': body, 'accountSid': accountSid}),
   );
 }
 
@@ -106,40 +106,31 @@ void main() async {
 
   final storageService = StorageService();
   await storageService.init();
+  AccountAuthService.instance.setAccountFilter((sid) => storageService.account(sid) != null);
 
-  // Re-validate stored credentials on startup so a user whose Account SID /
-  // Auth Token was revoked or rotated is sent back to the auth screen instead
-  // of hitting a 401 at dial time. Only clear on a definitive rejection — a
-  // network failure leaves the credentials in place so we don't lock out a
-  // valid user who happens to be offline.
-  if (storageService.hasCredentials()) {
+  // Re-validate every stored account on startup so one whose Account SID /
+  // Auth Token was revoked or rotated is signed out instead of hitting a 401
+  // at dial time. Only on a definitive rejection — a network failure leaves
+  // the account in place so we don't lock out a valid user who happens to be
+  // offline. Linking each account's claim is left to AccountsService, which
+  // does it for every account it starts.
+  final verdicts = await Future.wait(storageService.accounts.map((account) async {
     try {
-      final isValid = await TwilioService.validateCredentials(
-        storageService.accountSid!,
-        storageService.authToken!,
-      );
-      if (!isValid) {
-        // The user may log into another line next: take this device off this one.
-        await AccountAuthService.instance.unregisterDevice(storageService.accountSid!);
-        await storageService.clearCredentials();
-      } else {
-        // Bind the identity to this account so RTDB reads/writes are authorized.
-        // ensureLinked skips the twilioLinkAccount call when the cached token
-        // already carries this account's claim (the common warm-start case);
-        // it only hits the function on a cold identity or an account switch.
-        // Best-effort — TwilioService/SubscriptionService also ensureLinked
-        // before their own RTDB access, and offline falls back to defaults.
-        try {
-          await AccountAuthService.instance.ensureLinked(
-            storageService.accountSid!,
-            storageService.authToken!,
-          );
-        } catch (e) {
-          debugPrint('Skipping startup account link: $e');
-        }
-      }
+      return (account, await TwilioService.validateCredentials(account.sid, account.authToken));
     } catch (e) {
-      debugPrint('Skipping startup credential validation: $e');
+      debugPrint('Skipping startup credential validation for ${account.sid}: $e');
+      return (account, true);
+    }
+  }));
+  for (final (account, isValid) in verdicts) {
+    if (isValid) continue;
+    // Take this device off the line before its credentials go.
+    await AccountAuthService.instance.unregisterDevice(account.sid);
+    await storageService.removeAccount(account.sid);
+    if (storageService.hasCredentials()) {
+      await AccountAuthService.instance.unlink(account.sid);
+    } else {
+      await AccountAuthService.instance.signOut();
     }
   }
 

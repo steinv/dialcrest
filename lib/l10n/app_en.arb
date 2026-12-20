@@ -614,5 +614,38 @@
   "today": "Today",
   "@today": {},
   "yesterday": "Yesterday",
-  "@yesterday": {}
+  "@yesterday": {},
+
+  "accountsTitle": "Twilio accounts",
+  "@accountsTitle": {},
+
+  "accountsSubtitle": "Every account rings and receives messages on this device. Tap one to show its lines.",
+  "@accountsSubtitle": {},
+
+  "addAccount": "Add account",
+  "@addAccount": {},
+
+  "addAccountTitle": "Add a Twilio account",
+  "@addAccountTitle": {},
+
+  "removeAccount": "Remove account",
+  "@removeAccount": {},
+
+  "removeAccountConfirmMessage": "Remove {account} from this device? It stops ringing and receiving messages here, and its Account SID and Auth Token are deleted from this device.",
+  "@removeAccountConfirmMessage": {
+    "placeholders": { "account": {} }
+  },
+
+  "tooManyAccountsError": "You can add at most {max} Twilio accounts.",
+  "@tooManyAccountsError": {
+    "placeholders": { "max": { "type": "int" } }
+  },
+
+  "newMessageOnAccountTitle": "New message · {account}",
+  "@newMessageOnAccountTitle": {
+    "placeholders": { "account": {} }
+  },
+
+  "logOutAllConfirmMessage": "This removes all your Twilio accounts (Account SID and Auth Token) from this device. You can reconnect at any time.",
+  "@logOutAllConfirmMessage": {}
 }

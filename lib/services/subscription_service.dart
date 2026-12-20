@@ -46,8 +46,12 @@ class SubscriptionService {
   /// returns them to users who are still eligible.
   static const String _androidFreeTrialOfferPrefix = 'free-trial';
 
-  final String accountSid;
   final StorageService _storageService;
+
+  /// The account a purchase is recorded against (only informational: the
+  /// license belongs to the person and covers every account on the device).
+  /// The first account signed in; null once none is.
+  String? get _purchaseAccountSid => _storageService.primaryAccount?.sid;
   final FirebaseFunctions _firebaseFunctions = FirebaseFunctions.instanceFor(
     region: 'europe-west1',
   );
@@ -95,7 +99,6 @@ class SubscriptionService {
   void Function()? onEntitlementVerified;
 
   SubscriptionService({
-    required this.accountSid,
     required StorageService storageService,
   }) : _storageService = storageService {
     _purchaseSubscription = _inAppPurchase.purchaseStream.listen(
@@ -137,18 +140,19 @@ class SubscriptionService {
   /// Function — database.rules.json opens read access to exactly this child.
   /// The authoritative check that actually gates calling still lives
   /// server-side in twilioAccessToken.
-  Future<SubscriptionStatus?> fetchOverride() async {
+  Future<SubscriptionStatus?> fetchOverride([String? accountSid]) async {
+    final account = accountSid != null
+        ? _storageService.account(accountSid)
+        : _storageService.primaryAccount;
+    if (account == null) return null;
     // The node is account-scoped in RTDB rules, so authorize this read with
     // the account claim first (see AccountAuthService).
-    await AccountAuthService.instance.ensureLinked(
-      accountSid,
-      _storageService.authToken,
-    );
+    await AccountAuthService.instance.ensureLinked(account.sid, account.authToken);
     final snapshot = await FirebaseDatabase.instanceFor(
       app: Firebase.app(),
       databaseURL:
           'https://twilio-phone-peblet-default-rtdb.europe-west1.firebasedatabase.app',
-    ).ref('/twilio/$accountSid/licenseOverride').get();
+    ).ref('/twilio/${account.sid}/licenseOverride').get();
     final until = snapshot.value;
     if (until is! num) return null;
     return SubscriptionStatus.override(
@@ -161,9 +165,10 @@ class SubscriptionService {
   /// override, else a lapsed paid subscription (shown as expired). The paid
   /// side is re-verified against the store, so it self-heals after a renewal;
   /// a failed refresh (offline, …) degrades to "no paid subscription" rather
-  /// than failing the whole lookup.
-  Future<SubscriptionStatus?> fetchLicense() async {
-    final overrideFuture = fetchOverride();
+  /// than failing the whole lookup. The override is [accountSid]'s (default:
+  /// the first account's): an override licenses one line.
+  Future<SubscriptionStatus?> fetchLicense([String? accountSid]) async {
+    final overrideFuture = fetchOverride(accountSid);
     final paidFuture = refreshPaidStatus().catchError(
       (_) => null as SubscriptionStatus?,
     );
@@ -365,8 +370,8 @@ class SubscriptionService {
         ? 'twilioVerifyApplePurchase'
         : 'twilioVerifyGooglePurchase';
     final params = Platform.isIOS
-        ? {'accountSid': accountSid, 'signedTransactionInfo': verificationData}
-        : {'accountSid': accountSid, 'purchaseToken': verificationData};
+        ? {'accountSid': _purchaseAccountSid, 'signedTransactionInfo': verificationData}
+        : {'accountSid': _purchaseAccountSid, 'purchaseToken': verificationData};
     final response = await _firebaseFunctions
         .httpsCallable(callable)
         .call(params);
@@ -383,7 +388,7 @@ class SubscriptionService {
     if (entitlement.isEmpty) return null;
     final response = await _firebaseFunctions
         .httpsCallable('twilioRefreshSubscription')
-        .call({'accountSid': accountSid, ...entitlement});
+        .call({'accountSid': _purchaseAccountSid, ...entitlement});
     return SubscriptionStatus.fromJson(
       Map<String, dynamic>.from(response.data as Map),
     );

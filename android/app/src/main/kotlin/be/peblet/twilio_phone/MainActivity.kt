@@ -87,6 +87,7 @@ class MainActivity : FlutterActivity() {
             "from" to from,
             "body" to intent.getStringExtra(IncomingMessageFcmHandler.EXTRA_BODY),
             "sid" to intent.getStringExtra(IncomingMessageFcmHandler.EXTRA_SID),
+            "accountSid" to intent.getStringExtra(IncomingMessageFcmHandler.EXTRA_ACCOUNT_SID),
         )
     }
 }

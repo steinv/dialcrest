@@ -2,12 +2,11 @@ import 'package:flutter/foundation.dart' show setEquals;
 import 'package:flutter/material.dart';
 import 'package:in_app_purchase/in_app_purchase.dart';
 import 'package:intl/intl.dart';
-import 'package:provider/provider.dart';
 import '../dto/IncomingPhoneNumbers.dart';
 import '../l10n/generated/app_localizations.dart';
 import '../models/subscription_status.dart';
-import '../services/account_auth_service.dart';
-import '../services/storage_service.dart';
+import '../models/twilio_account.dart';
+import '../services/accounts_service.dart';
 import '../services/subscription_service.dart';
 import '../services/twilio_service.dart';
 import '../widgets/license_purchase.dart';
@@ -18,11 +17,13 @@ import 'auth_screen.dart';
 /// app for incoming calls/texts, see/purchase their subscription, and log
 /// out of the connected Twilio account.
 class SettingsScreen extends StatefulWidget {
+  final AccountsService accountsService;
   final TwilioService twilioService;
   final SubscriptionService subscriptionService;
 
   const SettingsScreen({
     super.key,
+    required this.accountsService,
     required this.twilioService,
     required this.subscriptionService,
   });
@@ -126,7 +127,7 @@ class SettingsScreenState extends State<SettingsScreen> {
     });
     try {
       // Kick both off before awaiting so they run concurrently.
-      final licenseFuture = widget.subscriptionService.fetchLicense();
+      final licenseFuture = widget.subscriptionService.fetchLicense(widget.twilioService.accountSid);
       final productsFuture = widget.subscriptionService.loadProducts();
       final license = await licenseFuture;
       final products = await productsFuture;
@@ -394,7 +395,9 @@ class SettingsScreenState extends State<SettingsScreen> {
       context: context,
       builder: (context) => AlertDialog(
         title: Text(l10n.logOut),
-        content: Text(l10n.logOutConfirmMessage),
+        content: Text(widget.accountsService.services.length > 1
+            ? l10n.logOutAllConfirmMessage
+            : l10n.logOutConfirmMessage),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
@@ -409,20 +412,104 @@ class SettingsScreenState extends State<SettingsScreen> {
     );
     if (confirmed != true) return;
 
-    final storageService = Provider.of<StorageService>(context, listen: false);
-    // Stop this phone ringing / getting the line's messages once logged out —
-    // before the identity whose device record that is goes away.
-    await widget.twilioService.unregisterDevice();
-    await storageService.clearCredentials();
-    // Drop the anonymous Firebase identity so its account claim can't be reused
-    // by whoever logs in next on this device.
-    await AccountAuthService.instance.signOut();
+    // Stops this phone ringing / getting each line's messages, forgets the
+    // credentials, and drops the anonymous Firebase identity so its account
+    // claims can't be reused by whoever logs in next on this device.
+    await widget.accountsService.removeAllAccounts();
 
     if (!mounted) return;
     Navigator.of(context).pushAndRemoveUntil(
       MaterialPageRoute(builder: (_) => const AuthScreen()),
       (route) => false,
     );
+  }
+
+  /// Adds one more Twilio account, through the same sign-in screen. Once
+  /// added it is shown (HomeScreen follows [AccountsService]), with its own
+  /// onboarding if this device hasn't done that for it yet.
+  Future<void> _addAccount() async {
+    await Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => AuthScreen(
+          onAddAccount: (sid, token) async {
+            await widget.accountsService.addAccount(sid, token);
+          },
+        ),
+      ),
+    );
+  }
+
+  /// Confirms, then signs [accountSid] out of this device. Removing the last
+  /// one is a logout: back to the sign-in screen.
+  Future<void> _removeAccount(String accountSid) async {
+    final l10n = AppLocalizations.of(context)!;
+    final accounts = widget.accountsService;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(l10n.removeAccount),
+        content: Text(l10n.removeAccountConfirmMessage(accounts.displayName(accountSid))),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: Text(l10n.cancel),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: Text(l10n.removeAccount, style: const TextStyle(color: Colors.red)),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    await accounts.removeAccount(accountSid);
+    // Removing the shown account replaces this screen with the next account's;
+    // removing the last one leaves it mounted, to go back to sign-in.
+    if (!mounted || accounts.services.isNotEmpty) return;
+    Navigator.of(context).pushAndRemoveUntil(
+      MaterialPageRoute(builder: (_) => const AuthScreen()),
+      (route) => false,
+    );
+  }
+
+  /// The Twilio accounts on this device: tap one to show its lines, remove
+  /// one, or add another.
+  List<Widget> _buildAccountsSection() {
+    final l10n = AppLocalizations.of(context)!;
+    final accounts = widget.accountsService;
+    return [
+      _buildSectionHeader(
+        icon: Icons.account_circle_outlined,
+        title: l10n.accountsTitle,
+        subtitle: accounts.services.length > 1 ? l10n.accountsSubtitle : null,
+      ),
+      for (final service in accounts.services)
+        ListTile(
+          leading: Icon(
+            service == widget.twilioService ? Icons.radio_button_checked : Icons.radio_button_unchecked,
+            color: service == widget.twilioService ? Theme.of(context).colorScheme.primary : null,
+          ),
+          title: Text(accounts.displayName(service.accountSid)),
+          subtitle: Text(service.accountSid),
+          onTap: () => accounts.setActive(service.accountSid),
+          trailing: IconButton(
+            icon: const Icon(Icons.delete_outline),
+            tooltip: l10n.removeAccount,
+            onPressed: () => _removeAccount(service.accountSid),
+          ),
+        ),
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        child: Align(
+          alignment: Alignment.centerLeft,
+          child: TextButton.icon(
+            icon: const Icon(Icons.add),
+            label: Text(l10n.addAccount),
+            onPressed: accounts.services.length >= TwilioAccount.maxAccounts ? null : _addAccount,
+          ),
+        ),
+      ),
+    ];
   }
 
   /// Section header used above both number lists: an icon, a bold title, and
@@ -685,6 +772,8 @@ class SettingsScreenState extends State<SettingsScreen> {
       child: ListView(
         padding: const EdgeInsets.symmetric(vertical: 10),
         children: [
+          ..._buildAccountsSection(),
+          const Divider(height: 32),
           ..._buildLicenseSection(),
           const Divider(height: 32),
           _buildSectionHeader(

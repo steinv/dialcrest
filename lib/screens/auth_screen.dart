@@ -1,13 +1,19 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
+import '../../models/twilio_account.dart';
 import '../../services/storage_service.dart';
 import '../../services/twilio_service.dart';
 import '../l10n/generated/app_localizations.dart';
 import './home_screen.dart';
 
 class AuthScreen extends StatefulWidget {
-  const AuthScreen({super.key});
+  /// Set when adding one more account from Settings: called with the
+  /// validated credentials instead of signing in, after which the screen
+  /// closes itself.
+  final Future<void> Function(String accountSid, String authToken)? onAddAccount;
+
+  const AuthScreen({super.key, this.onAddAccount});
 
   @override
   _AuthScreenState createState() => _AuthScreenState();
@@ -54,13 +60,29 @@ class _AuthScreenState extends State<AuthScreen> {
         return;
       }
 
-      await storageService.saveCredentials(accountSid, authToken);
+      final onAddAccount = widget.onAddAccount;
+      if (onAddAccount != null) {
+        await onAddAccount(accountSid, authToken);
+        if (!mounted) return;
+        // Remove this route specifically: the added account's onboarding may
+        // already have been pushed on top of it.
+        final route = ModalRoute.of(context);
+        if (route != null) Navigator.of(context).removeRoute(route);
+        return;
+      }
+
+      await storageService.addAccount(accountSid, authToken);
 
       if (!mounted) return;
       // Navigate to home screen
       Navigator.of(context).pushReplacement(
         MaterialPageRoute(builder: (_) => HomeScreen()),
       );
+    } on TooManyAccountsException {
+      if (!mounted) return;
+      setState(() {
+        _errorMessage = AppLocalizations.of(context)!.tooManyAccountsError(TwilioAccount.maxAccounts);
+      });
     } on TestCredentialsException {
       if (!mounted) return;
       setState(() {
@@ -84,7 +106,9 @@ class _AuthScreenState extends State<AuthScreen> {
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context)!;
     return Scaffold(
-      appBar: AppBar(),
+      appBar: AppBar(
+        title: widget.onAddAccount != null ? Text(l10n.addAccountTitle) : null,
+      ),
       body: Padding(
         padding: const EdgeInsets.all(16.0),
         child: Form(

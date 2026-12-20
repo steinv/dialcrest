@@ -666,4 +666,39 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get yesterday => 'Yesterday';
+
+  @override
+  String get accountsTitle => 'Twilio accounts';
+
+  @override
+  String get accountsSubtitle =>
+      'Every account rings and receives messages on this device. Tap one to show its lines.';
+
+  @override
+  String get addAccount => 'Add account';
+
+  @override
+  String get addAccountTitle => 'Add a Twilio account';
+
+  @override
+  String get removeAccount => 'Remove account';
+
+  @override
+  String removeAccountConfirmMessage(Object account) {
+    return 'Remove $account from this device? It stops ringing and receiving messages here, and its Account SID and Auth Token are deleted from this device.';
+  }
+
+  @override
+  String tooManyAccountsError(int max) {
+    return 'You can add at most $max Twilio accounts.';
+  }
+
+  @override
+  String newMessageOnAccountTitle(Object account) {
+    return 'New message · $account';
+  }
+
+  @override
+  String get logOutAllConfirmMessage =>
+      'This removes all your Twilio accounts (Account SID and Auth Token) from this device. You can reconnect at any time.';
 }

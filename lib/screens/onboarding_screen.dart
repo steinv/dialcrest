@@ -240,7 +240,7 @@ class _OnboardingScreenState extends State<OnboardingScreen>
   Future<void> _loadLicense() async {
     setState(() => _licenseLoading = true);
     final licenseFuture = widget.subscriptionService
-        .fetchLicense()
+        .fetchLicense(widget.twilioService.accountSid)
         .catchError((_) => null as SubscriptionStatus?);
     final productsFuture = widget.subscriptionService.loadProducts();
     final license = await licenseFuture;
