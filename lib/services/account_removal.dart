@@ -71,6 +71,13 @@ class AccountRemoval {
         final pending = _storage.pendingUnregistrations;
         final done = <String>[];
         for (final sid in pending) {
+          // Still signed in: the app was closed halfway through the sign-out.
+          // Its service registers at launch, so taking it off the line now
+          // would leave an account that looks fine but no longer rings.
+          if (_storage.account(sid) != null) {
+            await _storage.removePendingUnregistration(sid);
+            continue;
+          }
           if (!await _auth.unregisterDevice(sid)) continue;
           await _storage.removePendingUnregistration(sid);
           done.add(sid);

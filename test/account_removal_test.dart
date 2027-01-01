@@ -76,6 +76,17 @@ void main() {
     expect(storage.pendingUnregistrations, isEmpty);
   });
 
+  test('app closed mid sign-out: the account is still signed in, so it stays on the line', () async {
+    // What a sign-out leaves behind when it doesn't get to removing the account.
+    await storage.addPendingUnregistration(sid(1));
+    final relaunched = StorageService(secureStorage: secure);
+    await relaunched.init();
+    await AccountRemoval(storage: relaunched, auth: auth).retryPending();
+    expect(relaunched.account(sid(1)), isNotNull);
+    expect(auth.log, isEmpty);
+    expect(relaunched.pendingUnregistrations, isEmpty);
+  });
+
   test('waits while the accounts are unreadable: it cannot tell whether the identity is in use', () async {
     auth.online = false;
     await removal.signOut([sid(1)]);
