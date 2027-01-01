@@ -761,9 +761,9 @@ class SettingsScreenState extends State<SettingsScreen> {
       child: ListView(
         padding: const EdgeInsets.symmetric(vertical: 10),
         children: [
-          ..._buildAccountsSection(),
-          const Divider(height: 32),
           ..._buildLicenseSection(),
+          const Divider(height: 32),
+          ..._buildAccountsSection(),
           const Divider(height: 32),
           _buildSectionHeader(
             icon: _vacationMode
