@@ -476,7 +476,22 @@ describe('Apple App Store Server Notifications', () => {
         expect(dbTree().subscriptions.apple.orig1.expiresAt).toBe(424242);
     });
 
-    it('swallows a re-verification failure and resolves normally (so index.ts can 200 or 500 as it sees fit)', async () => {
+    it('rethrows a transient Apple failure so the webhook 5xxes and Apple redelivers', async () => {
+        mockAppleFetch({ production: { status: 503 } });
+        const notifTx = signedPayload({ transactionId: 't1', originalTransactionId: 'orig1', productId: 'monthly-dialcrest-license', expiresDate: 1 });
+        const payload = signedPayload({ notificationType: 'DID_RENEW', data: { signedTransactionInfo: notifTx } });
+        await expect(lastValueFrom(handleAppleNotification(payload, testAppleConfig))).rejects.toMatchObject({ status: 503 });
+    });
+
+    it('rethrows a network failure reaching Apple', async () => {
+        (global as unknown as { fetch: typeof fetch }).fetch =
+            jest.fn().mockRejectedValue(new TypeError('fetch failed')) as unknown as typeof fetch;
+        const notifTx = signedPayload({ transactionId: 't1', originalTransactionId: 'orig1', productId: 'monthly-dialcrest-license', expiresDate: 1 });
+        const payload = signedPayload({ notificationType: 'DID_RENEW', data: { signedTransactionInfo: notifTx } });
+        await expect(lastValueFrom(handleAppleNotification(payload, testAppleConfig))).rejects.toThrow('fetch failed');
+    });
+
+    it('swallows a permanent re-verification failure (unknown transaction) and resolves normally', async () => {
         mockAppleFetch({});
         const notifTx = signedPayload({ transactionId: 't1', originalTransactionId: 'missing', productId: 'monthly-dialcrest-license', expiresDate: 1 });
         const payload = signedPayload({ notificationType: 'DID_RENEW', data: { signedTransactionInfo: notifTx } });
@@ -513,8 +528,23 @@ describe('Google RTDN handling and purchase-token rotation', () => {
         expect(dbTree().subscriptions.google.tokA).toBeDefined();
     });
 
-    it('swallows a Play API failure and resolves normally', async () => {
-        googleMocks().subscriptionsV2Get.mockRejectedValueOnce(new Error('play api down'));
+    it('rethrows a transient Play API failure so Pub/Sub redelivers the notification', async () => {
+        googleMocks().subscriptionsV2Get.mockRejectedValueOnce(Object.assign(new Error('play api down'), { response: { status: 503 } }));
+        await expect(lastValueFrom(handleGoogleNotification(
+            { subscriptionNotification: { notificationType: 4, purchaseToken: 'tokA', subscriptionId: 'dialcrest' } }, 'pkg', '{}',
+        ))).rejects.toThrow('play api down');
+        expect(dbTree()?.subscriptions).toBeUndefined();
+    });
+
+    it('rethrows a network-level Play API failure', async () => {
+        googleMocks().subscriptionsV2Get.mockRejectedValueOnce(Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }));
+        await expect(lastValueFrom(handleGoogleNotification(
+            { subscriptionNotification: { notificationType: 4, purchaseToken: 'tokA', subscriptionId: 'dialcrest' } }, 'pkg', '{}',
+        ))).rejects.toThrow('socket hang up');
+    });
+
+    it('swallows a permanent Play API failure (unknown token) and resolves normally', async () => {
+        googleMocks().subscriptionsV2Get.mockRejectedValueOnce(Object.assign(new Error('Not found'), { code: 404 }));
         await expect(lastValueFrom(handleGoogleNotification(
             { subscriptionNotification: { notificationType: 4, purchaseToken: 'tokA', subscriptionId: 'dialcrest' } }, 'pkg', '{}',
         ))).resolves.toBeUndefined();

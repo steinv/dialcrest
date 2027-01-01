@@ -3,17 +3,21 @@ import { lastValueFrom } from 'rxjs';
 import admin from 'firebase-admin';
 import twilio from 'twilio';
 import {
+    InvalidAccountSidError,
     InvalidTwilioCredentialsError,
+    MAX_LINKED_ACCOUNTS,
     accessToken,
     callbackIncomingCall,
     callbackIncomingMessage,
     configureSelectedNumbers,
     getIncomingAppSid,
     isValidTwilioSignature,
+    linkTwilioAccount,
     rememberAuthToken,
     recordDeviceCheckIn,
     registerMessagingDevice,
     resetAuthTokenCacheForTests,
+    unlinkTwilioAccount,
     unregisterDevice,
     verifyTwilioCredentials,
 } from './twilio';
@@ -465,7 +469,7 @@ const DAY = 24 * 60 * 60 * 1000;
 /** Seeds the per-device registry and (optionally) the line's license override and subscription records. */
 async function seedLine(opts: {
     licenseOverride?: number;
-    devices?: Record<string, { subscription?: string | null; fcmToken?: string; lastSeen?: number }>;
+    devices?: Record<string, { subscription?: string | null; fcmToken?: string; muted?: boolean; lastSeen?: number }>;
     subscriptions?: Record<string, number>; // record path → expiresAt
     legacyTokens?: string[];
 }) {
@@ -604,6 +608,27 @@ describe('callbackIncomingMessage notifies entitled devices only', () => {
         expect((await incomingSms()).tokens).toEqual(['same']);
     });
 
+    it('sends an alert to iOS (the OS shows it even with the app swiped away) and data-only to Android', async () => {
+        await seedLine({ licenseOverride: Date.now() + DAY, devices: { devA: { fcmToken: 'fcmA', muted: false } } });
+        await incomingSms();
+        expect(sendMock.mock.calls[0][0]).toMatchObject({
+            android: { priority: 'high' },
+            apns: { headers: { 'apns-push-type': 'alert' }, payload: { aps: { alert: { title: '+321', body: 'hi' } } } },
+        });
+        expect(sendMock.mock.calls[0][0].apns.payload.aps['content-available']).toBeUndefined();
+    });
+
+    it('skips a device in vacation mode (muted)', async () => {
+        await seedLine({ licenseOverride: Date.now() + DAY, devices: { away: { fcmToken: 'fcmAway', muted: true }, home: { fcmToken: 'fcmHome' } } });
+        expect((await incomingSms()).tokens).toEqual(['fcmHome']);
+    });
+
+    it('sends an older app (it never reports muted) the silent push it can hide in vacation mode', async () => {
+        await seedLine({ licenseOverride: Date.now() + DAY, devices: { old: { fcmToken: 'fcmOld' } } });
+        await incomingSms();
+        expect(sendMock.mock.calls[0][0].apns).toEqual({ headers: { 'apns-priority': '10' }, payload: { aps: { 'content-available': 1 } } });
+    });
+
     it('deletes the record of a device whose token FCM reports as unregistered (its install is gone)', async () => {
         await seedLine({ licenseOverride: Date.now() + DAY, devices: { devA: { fcmToken: 'dead' }, devB: { fcmToken: 'live' } } });
         sendMock.mockImplementation(({ token }: { token: string }) => token === 'dead' ?
@@ -639,6 +664,27 @@ describe('device registry writes', () => {
         const { response } = fakeResponse();
         await callbackIncomingMessage(signedWebhook('twilioIncomingMessage', { AccountSid: SID, From: '+321', To: '+322', Body: 'x' }), response);
         expect(send).not.toHaveBeenCalled();
+    });
+
+    it.each([
+        ['recordDeviceCheckIn (token mint)', () => recordDeviceCheckIn(SID, 'newUid', null, 'fcmA')],
+        ['registerMessagingDevice from an older app', () => registerMessagingDevice(SID, 'newUid', 'fcmA')],
+    ])('%s under a new uid keeps the install\'s vacation mode', async (_name, checkIn) => {
+        await admin.database().ref(`/twilio/${SID}/devices/oldUid`).set({ fcmToken: 'fcmA', muted: true, lastSeen: Date.now() - DAY });
+        await lastValueFrom(checkIn());
+        const devices = dbTree().twilio[SID].devices;
+        expect(devices.oldUid).toBeUndefined();
+        expect(devices.newUid.muted).toBe(true);
+    });
+
+    it('a new uid\'s own vacation mode wins over the old record\'s', async () => {
+        const db = admin.database();
+        await db.ref(`/twilio/${SID}/devices/oldUid`).set({ fcmToken: 'fcmA', muted: true, lastSeen: Date.now() - DAY });
+        await lastValueFrom(registerMessagingDevice(SID, 'newUid', 'fcmA', false));
+        expect(dbTree().twilio[SID].devices.newUid.muted).toBe(false);
+        await db.ref(`/twilio/${SID}/devices/olderUid`).set({ fcmToken: 'fcmA', muted: true, lastSeen: Date.now() - DAY });
+        await lastValueFrom(recordDeviceCheckIn(SID, 'newUid', null, 'fcmA'));
+        expect(dbTree().twilio[SID].devices.newUid.muted).toBe(false);
     });
 
     it('recordDeviceCheckIn stores the pointer and lastSeen without touching the FCM token', async () => {
@@ -726,6 +772,16 @@ describe('verifyTwilioCredentials', () => {
         await verifyTwilioCredentials(SID, AUTH_TOKEN);
         expect(client.accountFetch).toHaveBeenCalled();
         expect(dbTree().twilio[SID].secret.authToken).toBe(AUTH_TOKEN);
+    });
+
+    it('treats a corrupted (non-string) stored token as absent and heals it once Twilio confirms', async () => {
+        await admin.database().ref(`/twilio/${SID}/secret`).set({ authToken: { createdAt: 1 }, previousAuthToken: 'older' });
+        const client = fakeTwilioClient();
+        twilioFactory().mockReturnValue(client);
+        await expect(verifyTwilioCredentials(SID, AUTH_TOKEN)).resolves.toBeUndefined();
+        expect(client.accountFetch).toHaveBeenCalled();
+        expect(dbTree().twilio[SID].secret.authToken).toBe(AUTH_TOKEN);
+        expect(dbTree().twilio[SID].secret.previousAuthToken).toBe('older');
     });
 
     it('rejects missing credentials outright', async () => {
@@ -822,5 +878,75 @@ describe('primary + secondary Auth Token (keep both, accept either)', () => {
         twilioFactory().mockReturnValue(fakeTwilioClient());
         await lastValueFrom(rememberAuthToken(SID, SECONDARY));
         expect(dbTree().twilio[SID].secret).toEqual({ authToken: SECONDARY, previousAuthToken: PRIMARY });
+    });
+});
+
+describe('account claims (several Twilio accounts on one device)', () => {
+    const sid = (n: number) => 'AC' + n.toString(16).padStart(32, '0');
+    const claims = (uid: string) => (admin as unknown as { __getUserClaims: (u: string) => any }).__getUserClaims(uid);
+    const seedClaims = (uid: string, c: Record<string, unknown>) =>
+        (admin as unknown as { __setUserClaims: (u: string, c: unknown) => void }).__setUserClaims(uid, c);
+
+    beforeEach(() => twilioFactory().mockReturnValue(fakeTwilioClient()));
+
+    it('adds a second account instead of replacing the first', async () => {
+        await lastValueFrom(linkTwilioAccount('dev1', sid(1), 'tok1'));
+        await lastValueFrom(linkTwilioAccount('dev1', sid(2), 'tok2'));
+        expect(claims('dev1')).toEqual({ accountSid: sid(2), accountSids: `|${sid(1)}|${sid(2)}|` });
+    });
+
+    it('keeps an account linked by an older app version, which only set accountSid', async () => {
+        seedClaims('dev1', { accountSid: sid(1) });
+        await lastValueFrom(linkTwilioAccount('dev1', sid(2), 'tok2'));
+        expect(claims('dev1').accountSids).toBe(`|${sid(1)}|${sid(2)}|`);
+    });
+
+    it('moves a re-linked account to the end without duplicating it', async () => {
+        await lastValueFrom(linkTwilioAccount('dev1', sid(1), 'tok1'));
+        await lastValueFrom(linkTwilioAccount('dev1', sid(2), 'tok2'));
+        await lastValueFrom(linkTwilioAccount('dev1', sid(1), 'tok1'));
+        expect(claims('dev1')).toEqual({ accountSid: sid(1), accountSids: `|${sid(2)}|${sid(1)}|` });
+    });
+
+    it('drops the least recently linked account past the cap, and stays under the 1000-byte claims limit', async () => {
+        for (let n = 1; n <= MAX_LINKED_ACCOUNTS + 1; n++) {
+            await lastValueFrom(linkTwilioAccount('dev1', sid(n), 'tok'));
+        }
+        const linked = claims('dev1').accountSids.split('|').filter(Boolean);
+        expect(linked).toHaveLength(MAX_LINKED_ACCOUNTS);
+        expect(linked).not.toContain(sid(1));
+        expect(JSON.stringify(claims('dev1')).length).toBeLessThan(1000);
+    });
+
+    it('keeps unrelated claims', async () => {
+        seedClaims('dev1', { other: true });
+        await lastValueFrom(linkTwilioAccount('dev1', sid(1), 'tok1'));
+        expect(claims('dev1').other).toBe(true);
+    });
+
+    it('does not link an account whose token Twilio refuses', async () => {
+        const client = fakeTwilioClient();
+        client.accountFetch.mockRejectedValue(Object.assign(new Error('Authenticate'), { status: 401 }));
+        twilioFactory().mockReturnValue(client);
+        await expect(lastValueFrom(linkTwilioAccount('dev1', sid(1), 'bad'))).rejects.toThrow();
+        expect(claims('dev1')).toBeUndefined();
+    });
+
+    it.each(['AC1', `${sid(1)}|${sid(2)}`, 'AC/../x'])('refuses a malformed AccountSid %p before calling Twilio', (bad) => {
+        expect(() => linkTwilioAccount('dev1', bad, 'tok')).toThrow(InvalidAccountSidError);
+        expect(twilioFactory()).not.toHaveBeenCalled();
+    });
+
+    it('unlinks one account and keeps the others', async () => {
+        await lastValueFrom(linkTwilioAccount('dev1', sid(1), 'tok1'));
+        await lastValueFrom(linkTwilioAccount('dev1', sid(2), 'tok2'));
+        await lastValueFrom(unlinkTwilioAccount('dev1', sid(2)));
+        expect(claims('dev1')).toEqual({ accountSid: sid(1), accountSids: `|${sid(1)}|` });
+    });
+
+    it('drops both account claims when the last account is unlinked', async () => {
+        seedClaims('dev1', { accountSid: sid(1), other: 1 });
+        await lastValueFrom(unlinkTwilioAccount('dev1', sid(1)));
+        expect(claims('dev1')).toEqual({ other: 1 });
     });
 });

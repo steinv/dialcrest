@@ -42,6 +42,8 @@ object IncomingMessageFcmHandler {
     const val EXTRA_FROM = "dialcrest_message_from"
     const val EXTRA_BODY = "dialcrest_message_body"
     const val EXTRA_SID = "dialcrest_message_sid"
+    /** The Twilio account the message came in on; the app can hold several. */
+    const val EXTRA_ACCOUNT_SID = "dialcrest_message_account_sid"
 
     fun handle(context: Context, data: Map<String, String>) {
         if (data[DATA_TYPE_KEY] != DATA_TYPE_INCOMING_MESSAGE) return
@@ -53,34 +55,40 @@ object IncomingMessageFcmHandler {
 
         val appContext = context.applicationContext
 
-        if (accountSid != null && isVacationMode(appContext, accountSid)) return
+        if (accountSid != null && (isVacationMode(appContext, accountSid) || !isSignedIn(appContext, accountSid))) return
 
         // onMessageReceived runs on a background thread; the channel (and the
         // foreground state it stands for) lives on the main thread.
         Handler(Looper.getMainLooper()).post {
             val channel = MainActivity.foregroundChannel
             if (channel == null) {
-                showNotification(appContext, from, body, messageSid)
+                showNotification(appContext, from, body, messageSid, accountSid)
                 return@post
             }
-            val arguments = mapOf("from" to from, "body" to body, "messageSid" to messageSid, "to" to to)
+            val arguments = mapOf(
+                "from" to from, "body" to body, "messageSid" to messageSid, "to" to to, "accountSid" to accountSid,
+                // The push only had room for the start of the text.
+                "truncated" to data["truncated"],
+            )
             channel.invokeMethod("onForegroundMessage", arguments, object : MethodChannel.Result {
                 override fun success(result: Any?) {
-                    if (result != true) showNotification(appContext, from, body, messageSid)
+                    if (result != true) showNotification(appContext, from, body, messageSid, accountSid)
                 }
 
                 override fun error(errorCode: String, errorMessage: String?, errorDetails: Any?) {
-                    showNotification(appContext, from, body, messageSid)
+                    showNotification(appContext, from, body, messageSid, accountSid)
                 }
 
                 override fun notImplemented() {
-                    showNotification(appContext, from, body, messageSid)
+                    showNotification(appContext, from, body, messageSid, accountSid)
                 }
             })
         }
     }
 
-    private fun showNotification(appContext: Context, from: String, body: String, messageSid: String) {
+    private fun showNotification(
+        appContext: Context, from: String, body: String, messageSid: String, accountSid: String?,
+    ) {
         ensureChannel(appContext)
 
         val launchIntent = appContext.packageManager
@@ -90,6 +98,7 @@ object IncomingMessageFcmHandler {
                 putExtra(EXTRA_FROM, from)
                 putExtra(EXTRA_BODY, body)
                 putExtra(EXTRA_SID, messageSid)
+                putExtra(EXTRA_ACCOUNT_SID, accountSid)
             } ?: return
         val pendingIntent = PendingIntent.getActivity(
             appContext,
@@ -125,6 +134,16 @@ object IncomingMessageFcmHandler {
     private fun isVacationMode(context: Context, accountSid: String): Boolean {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         return prefs.getBoolean("flutter.vacation_mode_$accountSid", false)
+    }
+
+    /**
+     * Mirrors StorageService.showsPushesFor (Dart): false once the account was
+     * removed from this device, even if the backend doesn't know that yet.
+     */
+    private fun isSignedIn(context: Context, accountSid: String): Boolean {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val accounts = prefs.getString("flutter.signed_in_accounts", null) ?: return true
+        return accounts.contains("|$accountSid|")
     }
 
     private fun ensureChannel(context: Context) {

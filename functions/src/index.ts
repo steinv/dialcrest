@@ -25,6 +25,8 @@ import {
     registerMessagingDevice,
     unregisterDevice,
     linkTwilioAccount,
+    unlinkTwilioAccount,
+    InvalidAccountSidError,
     rememberAuthToken,
 } from './twilio';
 import {
@@ -101,8 +103,13 @@ exports.twilioRegister = onCall({ enforceAppCheck: true, region: REGION, cors: t
         const { androidFcmSecret, iosApnPrivateKey } = pushSecrets();
         const accountSid = req.data['accountSid'];
         const authToken = req.data['authToken'];
+        // Credentials first: nothing may be written for an accountSid the caller
+        // hasn't proven (and whose format hasn't been checked) — a SID like
+        // "AC…/secret/authToken" would otherwise let ensureAccountCreated write
+        // under another tenant's nodes.
         return lastValueFrom(
-            ensureAccountCreated(accountSid).pipe(
+            requireTwilioCredentials(accountSid, authToken).pipe(
+                switchMap(() => ensureAccountCreated(accountSid)),
                 switchMap(() => createOrUpdatePushCredentials(
                     accountSid, authToken, iosApnCertificate.value(), iosApnPrivateKey, androidFcmSecret,
                 )),
@@ -210,9 +217,10 @@ exports.twilioAppleNotifications = onRequest(
             await lastValueFrom(handleAppleNotification(signedPayload, appleConfig()));
             res.status(200).send('ok');
         } catch (e) {
-            // 500 lets Apple retry a transient failure; handleAppleNotification
-            // already swallows per-transaction refresh errors, so this only
-            // fires on an unexpected/decoding failure.
+            // 500 lets Apple redeliver: handleAppleNotification rethrows only a
+            // transient refresh failure (Apple 5xx/429, network) and swallows
+            // permanent ones, so this fires for those and for unexpected
+            // decoding failures.
             console.error('Apple notification handler error', e);
             res.status(500).send('error');
         }
@@ -229,7 +237,10 @@ exports.twilioAppleNotifications = onRequest(
  * Play Console.
  */
 exports.onPlaySubscriptionNotification = onMessagePublished(
-    { topic: 'play-subscription-notifications', region: REGION, timeoutSeconds: 30, secrets: [twilioPebletSecret] },
+    // retry: a transient refresh failure (handleGoogleNotification rethrows only
+    // those) fails the invocation so Pub/Sub redelivers it, instead of acking a
+    // renewal or refund that never reached the record.
+    { topic: 'play-subscription-notifications', region: REGION, timeoutSeconds: 30, retry: true, secrets: [twilioPebletSecret] },
     (event) => {
         let message: unknown;
         try {
@@ -293,9 +304,11 @@ exports.twilioRegisterMessagingDevice = onCall({ enforceAppCheck: true, region: 
         if (typeof fcmToken !== 'string' || !FCM_TOKEN.test(fcmToken)) {
             throw new HttpsError('invalid-argument', 'invalid-fcm-token');
         }
+        // Vacation mode: no incoming-SMS pushes for this device. Absent from older apps.
+        const muted = typeof req.data['muted'] === 'boolean' ? req.data['muted'] : undefined;
         const uid = requireDeviceUid(req.auth?.uid);
         return lastValueFrom(requireTwilioCredentials(accountSid, req.data['authToken']).pipe(
-            switchMap(() => registerMessagingDevice(accountSid, uid, fcmToken)),
+            switchMap(() => registerMessagingDevice(accountSid, uid, fcmToken, muted)),
         ));
     }
 );
@@ -330,6 +343,28 @@ exports.twilioLinkAccount = onCall({ enforceAppCheck: true, region: REGION, cors
     (req) => {
         const uid = req.auth?.uid;
         if (!uid) throw new HttpsError('unauthenticated', 'Must be signed in to link a Twilio account.');
-        return lastValueFrom(linkTwilioAccount(uid, req.data['accountSid'], req.data['authToken']));
+        try {
+            return lastValueFrom(linkTwilioAccount(uid, req.data['accountSid'], req.data['authToken']));
+        } catch (e) {
+            if (e instanceof InvalidAccountSidError) throw new HttpsError('invalid-argument', 'invalid-account-sid');
+            throw e;
+        }
+    }
+);
+
+/**
+ * Takes an account off the caller's account claims when the user removes it
+ * from the app (twilioLinkAccount adds accounts, it never replaces them). Needs
+ * no Auth Token: a caller can only ever narrow its OWN identity's access, and
+ * removing an account must work even after its token was rotated.
+ */
+exports.twilioUnlinkAccount = onCall({ enforceAppCheck: true, region: REGION, cors: true, timeoutSeconds: 30 },
+    (req) => {
+        const accountSid = req.data['accountSid'];
+        if (typeof accountSid !== 'string' || !ACCOUNT_SID.test(accountSid)) {
+            throw new HttpsError('invalid-argument', 'invalid-account-sid');
+        }
+        const uid = requireDeviceUid(req.auth?.uid);
+        return lastValueFrom(unlinkTwilioAccount(uid, accountSid));
     }
 );

@@ -8,7 +8,7 @@ import {
     entitledDevices,
     incomingCallIdentities,
     incomingCallTwiml,
-    incomingMessagePushData,
+    incomingMessagePush,
     incomingMessageTargets,
     outgoingCallTwiml,
     subscriptionsToCheck,
@@ -141,7 +141,7 @@ async function readEntitledDevices(firebase: FirebaseConfig, accountSid: string,
     return { licenseOverride, entitled: entitledDevices(devices, licenseOverride, subscriptionExpiries, now) };
 }
 
-/** Inbound SMS/MMS: data-only push to each entitled device, dropping tokens FCM no longer knows. */
+/** Inbound SMS/MMS: push to each entitled, unmuted device (an alert on iOS), dropping tokens FCM no longer knows. */
 async function incomingMessage(firebase: FirebaseConfig, accountSid: string, params: URLSearchParams): Promise<Response> {
     const now = Date.now();
     const [{ licenseOverride, entitled }, legacyTokens] = await Promise.all([
@@ -149,14 +149,17 @@ async function incomingMessage(firebase: FirebaseConfig, accountSid: string, par
         rtdbGet<Record<string, unknown>>(firebase, dbPaths.messagingTokens(accountSid)),
     ]);
     const targets = incomingMessageTargets(accountSid, entitled, legacyTokens, licenseOverride, now);
-    const data = incomingMessagePushData({
+    const fields = {
         accountSid,
         from: params.get('From') ?? '',
         to: params.get('To') ?? '',
         body: params.get('Body') ?? '',
         messageSid: params.get('MessageSid') ?? '',
-    });
-    const results = await Promise.allSettled(targets.map(({ fcmToken }) => sendDataMessage(firebase, fcmToken, data)));
+    };
+    const results = await Promise.allSettled(targets.map(({ fcmToken, alert }) => {
+        const { data, apns } = incomingMessagePush(fields, alert);
+        return sendDataMessage(firebase, fcmToken, data, apns);
+    }));
     await Promise.allSettled(results.map((result, i) => result.status === 'fulfilled' && result.value === 'unregistered' ?
         rtdbDelete(firebase, targets[i].removePath) :
         Promise.resolve()));

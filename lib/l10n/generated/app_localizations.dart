@@ -1195,6 +1195,60 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Yesterday'**
   String get yesterday;
+
+  /// No description provided for @accountsTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Twilio accounts'**
+  String get accountsTitle;
+
+  /// No description provided for @accountsSubtitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Every account rings and receives messages on this device. Tap one to show its lines.'**
+  String get accountsSubtitle;
+
+  /// No description provided for @addAccount.
+  ///
+  /// In en, this message translates to:
+  /// **'Add account'**
+  String get addAccount;
+
+  /// No description provided for @addAccountTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Add a Twilio account'**
+  String get addAccountTitle;
+
+  /// No description provided for @removeAccount.
+  ///
+  /// In en, this message translates to:
+  /// **'Remove account'**
+  String get removeAccount;
+
+  /// No description provided for @removeAccountConfirmMessage.
+  ///
+  /// In en, this message translates to:
+  /// **'Remove {account} from this device? It stops ringing and receiving messages here, and its Account SID and Auth Token are deleted from this device.'**
+  String removeAccountConfirmMessage(Object account);
+
+  /// No description provided for @tooManyAccountsError.
+  ///
+  /// In en, this message translates to:
+  /// **'You can add at most {max} Twilio accounts.'**
+  String tooManyAccountsError(int max);
+
+  /// No description provided for @newMessageOnAccountTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'New message · {account}'**
+  String newMessageOnAccountTitle(Object account);
+
+  /// No description provided for @logOutAllConfirmMessage.
+  ///
+  /// In en, this message translates to:
+  /// **'This removes all your Twilio accounts (Account SID and Auth Token) from this device. You can reconnect at any time.'**
+  String get logOutAllConfirmMessage;
 }
 
 class _AppLocalizationsDelegate

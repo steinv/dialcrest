@@ -31,6 +31,10 @@ jest.mock('./twilio', () => ({
     registerMessagingDevice: jest.fn(() => require('rxjs').of(undefined)),
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     unregisterDevice: jest.fn(() => require('rxjs').of(undefined)),
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    unlinkTwilioAccount: jest.fn(() => require('rxjs').of(undefined)),
+    linkTwilioAccount: jest.fn(),
+    InvalidAccountSidError: class InvalidAccountSidError extends Error {},
     callbackIncomingCall: jest.fn(),
     callbackOutgoingCall: jest.fn(),
     callbackCallStatusChanges: jest.fn(),
@@ -108,6 +112,25 @@ describe('twilioRegister', () => {
         expect(twilioMocks().createOrUpdatePushCredentials).toHaveBeenCalledWith(
             'AC1', 'tok', expect.any(String), expect.any(String), expect.any(String),
         );
+    });
+
+    it('writes nothing and provisions nothing when the Auth Token is not valid for the account', async () => {
+        const { InvalidTwilioCredentialsError } = twilioMocks();
+        twilioMocks().verifyTwilioCredentials.mockRejectedValueOnce(new InvalidTwilioCredentialsError('AC1'));
+        await expect(functions.twilioRegister.run({ data: { accountSid: 'AC1', authToken: 'guessed' } }))
+            .rejects.toMatchObject({ code: 'permission-denied', message: 'invalid-twilio-credentials' });
+        expect(dbTree()?.twilio?.AC1).toBeUndefined();
+        expect(twilioMocks().createOrUpdatePushCredentials).not.toHaveBeenCalled();
+        expect(twilioMocks().rememberAuthToken).not.toHaveBeenCalled();
+    });
+
+    it('cannot write under another tenant\'s nodes via a path-shaped accountSid', async () => {
+        const { InvalidTwilioCredentialsError } = twilioMocks();
+        twilioMocks().verifyTwilioCredentials.mockRejectedValueOnce(new InvalidTwilioCredentialsError('x'));
+        await grantOverride('AC1', 123456789);
+        await expect(functions.twilioRegister.run({ data: { accountSid: 'AC1/licenseOverride', authToken: 'tok' } }))
+            .rejects.toMatchObject({ code: 'permission-denied' });
+        expect(dbTree().twilio.AC1.licenseOverride).toBe(123456789);
     });
 
     it('never touches an existing license override on re-registration', async () => {
@@ -188,8 +211,8 @@ describe('twilioAccessToken (subscription gating)', () => {
 describe('twilioAccessToken (credentials + per-device registry)', () => {
     it('refuses with permission-denied, minting nothing, when the Auth Token is not valid for the account', async () => {
         const { InvalidTwilioCredentialsError } = twilioMocks();
-        twilioMocks().verifyTwilioCredentials.mockRejectedValueOnce(new InvalidTwilioCredentialsError('AC1'));
         await functions.twilioRegister.run({ data: { accountSid: 'AC1', authToken: 'tok' } });
+        twilioMocks().verifyTwilioCredentials.mockRejectedValueOnce(new InvalidTwilioCredentialsError('AC1'));
         await expect(functions.twilioAccessToken.run({ auth: DEVICE, data: { accountSid: 'AC1', authToken: 'guessed', callerId: 'x' } }))
             .rejects.toMatchObject({ code: 'permission-denied', message: 'invalid-twilio-credentials' });
         expect(twilioMocks().accessToken).not.toHaveBeenCalled();
@@ -285,13 +308,51 @@ describe('twilioUnregisterDevice', () => {
     });
 });
 
+describe('twilioUnlinkAccount', () => {
+    const SID = 'AC' + '0'.repeat(31) + '1';
+
+    it('removes the account from the caller\'s own claims, without needing the Auth Token', async () => {
+        await functions.twilioUnlinkAccount.run({ auth: DEVICE, data: { accountSid: SID } });
+        expect(twilioMocks().unlinkTwilioAccount).toHaveBeenCalledWith('device1', SID);
+        expect(twilioMocks().verifyTwilioCredentials).not.toHaveBeenCalled();
+    });
+
+    it('requires a signed-in device', async () => {
+        await expect(functions.twilioUnlinkAccount.run({ data: { accountSid: SID } }))
+            .rejects.toMatchObject({ code: 'unauthenticated' });
+        expect(twilioMocks().unlinkTwilioAccount).not.toHaveBeenCalled();
+    });
+
+    it.each([undefined, '', 'AC1', `${SID}|${SID}`])('rejects a malformed AccountSid %p', async (accountSid) => {
+        await expect(functions.twilioUnlinkAccount.run({ auth: DEVICE, data: { accountSid } }))
+            .rejects.toMatchObject({ code: 'invalid-argument' });
+        expect(twilioMocks().unlinkTwilioAccount).not.toHaveBeenCalled();
+    });
+});
+
+describe('twilioLinkAccount', () => {
+    it('maps a malformed AccountSid to invalid-argument', async () => {
+        const { InvalidAccountSidError } = twilioMocks();
+        twilioMocks().linkTwilioAccount.mockImplementationOnce(() => { throw new InvalidAccountSidError(); });
+        await expect(functions.twilioLinkAccount.run({ auth: DEVICE, data: { accountSid: 'AC1', authToken: 'tok' } }))
+            .rejects.toMatchObject({ code: 'invalid-argument' });
+    });
+});
+
 describe('twilioRegisterMessagingDevice', () => {
     const FCM = 'dAbC-123_x:APA91bExample';
 
     it('registers the device once the Auth Token is verified for the account', async () => {
         await functions.twilioRegisterMessagingDevice.run({ auth: DEVICE, data: { accountSid: 'AC1', authToken: 'tok', fcmToken: FCM } });
         expect(twilioMocks().verifyTwilioCredentials).toHaveBeenCalledWith('AC1', 'tok');
-        expect(twilioMocks().registerMessagingDevice).toHaveBeenCalledWith('AC1', 'device1', FCM);
+        expect(twilioMocks().registerMessagingDevice).toHaveBeenCalledWith('AC1', 'device1', FCM, undefined);
+    });
+
+    it('passes vacation mode on as muted, ignoring a non-boolean value', async () => {
+        await functions.twilioRegisterMessagingDevice.run({ auth: DEVICE, data: { accountSid: 'AC1', authToken: 'tok', fcmToken: FCM, muted: true } });
+        expect(twilioMocks().registerMessagingDevice).toHaveBeenLastCalledWith('AC1', 'device1', FCM, true);
+        await functions.twilioRegisterMessagingDevice.run({ auth: DEVICE, data: { accountSid: 'AC1', authToken: 'tok', fcmToken: FCM, muted: 'yes' } });
+        expect(twilioMocks().registerMessagingDevice).toHaveBeenLastCalledWith('AC1', 'device1', FCM, undefined);
     });
 
     it('refuses another tenant\'s AccountSid without its Auth Token (no SMS interception)', async () => {
@@ -395,6 +456,13 @@ describe('twilioAppleNotifications webhook', () => {
         expect(dbTree().subscriptions.apple.orig1.expiresAt).toBe(12345);
     });
 
+    it('responds 500 (so Apple redelivers) when Apple\'s API fails transiently', async () => {
+        mockAppleFetch({ production: { status: 503 } });
+        const res = await post({ signedPayload: appleSignedJws(sandboxNotification()) });
+        expect(res.status).toHaveBeenCalledWith(500);
+        expect(dbTree()?.subscriptions).toBeUndefined();
+    });
+
     it('rejects an unsigned/forged notification with 401 before calling Apple or touching the DB', async () => {
         const fetchMock = mockAppleFetch({});
         const res = await post({ signedPayload: signedPayload(sandboxNotification()) });
@@ -441,6 +509,13 @@ describe('onPlaySubscriptionNotification', () => {
             data: { message: { json: { subscriptionNotification: { notificationType: 4, purchaseToken: 'tokA', subscriptionId: 'dialcrest' } } } },
         });
         expect(dbTree().subscriptions.google.tokA.expiresAt).toBe(54321);
+    });
+
+    it('fails the invocation on a transient Play API failure, so Pub/Sub redelivers it', async () => {
+        googleMocks().subscriptionsV2Get.mockRejectedValueOnce(Object.assign(new Error('backend error'), { code: 500 }));
+        await expect(functions.onPlaySubscriptionNotification.run({
+            data: { message: { json: { subscriptionNotification: { notificationType: 2, purchaseToken: 'tokA', subscriptionId: 'dialcrest' } } } },
+        })).rejects.toThrow('backend error');
     });
 
     it('does not throw when the Pub/Sub message body is not valid JSON', async () => {

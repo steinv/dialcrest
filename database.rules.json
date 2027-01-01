@@ -11,18 +11,22 @@
           ".read": false,
           ".write": false
         },
+        /* Account access: the identity's `accountSids` claim lists every Twilio
+           account it is linked to as `|AC…|AC…|` (twilioLinkAccount). The old
+           single `accountSid` claim is still honored for older app versions.
+           The SID format check keeps a key with a `|` in it from matching. */
         /* License override: an epoch-ms timestamp set by hand in the Firebase
            console (licenses every device on the line until then). Readable by
            the account so Settings can show it; never client-writable. */
         "licenseOverride": {
-          ".read": "auth.token.accountSid === $accountSid"
+          ".read": "auth != null && (auth.token.accountSid === $accountSid || ($accountSid.matches(/^AC[0-9a-f]{32}$/) && auth.token.accountSids.contains('|' + $accountSid + '|')))"
         },
         "twiml-app-sid": {
-          ".read": "auth.token.accountSid === $accountSid"
+          ".read": "auth != null && (auth.token.accountSid === $accountSid || ($accountSid.matches(/^AC[0-9a-f]{32}$/) && auth.token.accountSids.contains('|' + $accountSid + '|')))"
         },
         "configuration": {
-          ".read": "auth.token.accountSid === $accountSid",
-          ".write": "auth.token.accountSid === $accountSid",
+          ".read": "auth != null && (auth.token.accountSid === $accountSid || ($accountSid.matches(/^AC[0-9a-f]{32}$/) && auth.token.accountSids.contains('|' + $accountSid + '|')))",
+          ".write": "auth != null && (auth.token.accountSid === $accountSid || ($accountSid.matches(/^AC[0-9a-f]{32}$/) && auth.token.accountSids.contains('|' + $accountSid + '|')))",
           "advancedNumberConfig": {
             ".validate": "newData.isBoolean()"
           }

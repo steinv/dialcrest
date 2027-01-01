@@ -5,6 +5,9 @@ import {
     entitledDevices,
     incomingCallIdentities,
     incomingCallTwiml,
+    incomingMessageApns,
+    incomingMessagePush,
+    PUSH_PAYLOAD_BUDGET,
     incomingMessageTargets,
     outgoingCallTwiml,
     subscriptionsToCheck,
@@ -105,5 +108,84 @@ describe('per-device entitlement rules', () => {
         const entitled = entitledDevices(devices, NOW - 1, { [PAID]: NOW + 1 }, NOW);
         expect(incomingMessageTargets('AC1', entitled, { fcmOld: true }, NOW - 1, NOW).map((t) => t.fcmToken)).toEqual(['fcmPay']);
         expect(incomingMessageTargets('AC1', entitled, { fcmOld: true }, NOW + 1, NOW).map((t) => t.fcmToken)).toEqual(['fcmPay', 'fcmOld']);
+    });
+
+    it('skips a muted (vacation-mode) device', () => {
+        const entitled = [
+            { uid: 'away', record: { fcmToken: 'fcmAway', muted: true, lastSeen: NOW } },
+            { uid: 'home', record: { fcmToken: 'fcmHome', muted: false, lastSeen: NOW } },
+        ];
+        expect(incomingMessageTargets('AC1', entitled, null, NOW - 1, NOW).map((t) => t.fcmToken)).toEqual(['fcmHome']);
+    });
+
+    it('sends an alert only to apps that report vacation mode server-side (their record has muted)', () => {
+        const entitled = [
+            { uid: 'new', record: { fcmToken: 'fcmNew', muted: false, lastSeen: NOW } },
+            { uid: 'old', record: { fcmToken: 'fcmOld', lastSeen: NOW } },
+        ];
+        expect(incomingMessageTargets('AC1', entitled, { fcmLegacy: true }, NOW + 1, NOW).map((t) => [t.fcmToken, t.alert])).toEqual([
+            ['fcmNew', true], ['fcmOld', false], ['fcmLegacy', false],
+        ]);
+    });
+});
+
+describe('incomingMessagePush', () => {
+    const fields = { accountSid: 'AC1', from: '+32470', to: '+32471', body: 'hi', messageSid: 'SM1' };
+    const bytes = ({ data, apns }: ReturnType<typeof incomingMessagePush>) =>
+        new TextEncoder().encode(JSON.stringify({ ...data, ...apns.payload })).length;
+
+    it('keeps a short text whole, as an alert or silent', () => {
+        expect(incomingMessagePush(fields, true)).toEqual({
+            data: { dialcrest_type: 'incoming_message', accountSid: 'AC1', to: '+32471', body: 'hi', messageSid: 'SM1', sender: '+32470' },
+            apns: incomingMessageApns({ from: '+32470', body: 'hi' }),
+        });
+        expect(incomingMessagePush(fields, false).apns).toEqual({
+            headers: { 'apns-priority': '10' }, payload: { aps: { 'content-available': 1 } },
+        });
+    });
+
+    it.each([
+        ['a 1,600-character Cyrillic SMS', 'Ж'.repeat(1600)],
+        ['a 4,096-character WhatsApp text', 'a'.repeat(4096)],
+        ['emoji', '😀'.repeat(1500)],
+        ['characters JSON escapes', '"\\n'.repeat(800)],
+    ])('shortens %s to fit the push size limit in bytes', (_name, body) => {
+        for (const alert of [true, false]) {
+            const push = incomingMessagePush({ ...fields, body }, alert);
+            expect(bytes(push)).toBeLessThanOrEqual(PUSH_PAYLOAD_BUDGET);
+            // Whole if it fits (a silent push has no alert copy), else a shortened start.
+            if (push.data.body !== body) {
+                expect(push.data.body.endsWith('…')).toBe(true);
+                expect(body.startsWith(push.data.body.slice(0, -1))).toBe(true);
+            }
+        }
+        expect(incomingMessagePush({ ...fields, body }, true).data.body).not.toBe(body);
+    });
+
+    it('tells the app when the data text is not the whole message', () => {
+        const push = incomingMessagePush({ ...fields, body: 'Ж'.repeat(1600) }, true);
+        expect(push.data.truncated).toBe('true');
+        expect(incomingMessagePush(fields, true).data).not.toHaveProperty('truncated');
+    });
+
+    it('shortens the data text first, keeping the alert', () => {
+        const body = 'Ж'.repeat(1600);
+        const push = incomingMessagePush({ ...fields, body }, true);
+        expect((push.apns.payload.aps.alert as { body: string }).body).toBe(`${'Ж'.repeat(500)}…`);
+    });
+});
+
+describe('incomingMessageApns', () => {
+    it('is an alert titled with the sender, without its channel prefix', () => {
+        expect(incomingMessageApns({ from: 'whatsapp:+32470', body: 'hi' })).toEqual({
+            headers: { 'apns-priority': '10', 'apns-push-type': 'alert' },
+            payload: { aps: { alert: { title: '+32470', body: 'hi' }, sound: 'default', 'thread-id': 'whatsapp:+32470' } },
+        });
+    });
+
+    it('truncates a long text (whole characters) to keep the push under the APNs size limit', () => {
+        const body = '😀'.repeat(600);
+        const alertBody = incomingMessageApns({ from: '+32', body }).payload.aps.alert.body;
+        expect(alertBody).toBe(`${'😀'.repeat(500)}…`);
     });
 });

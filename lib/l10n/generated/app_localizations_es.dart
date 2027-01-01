@@ -674,4 +674,39 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String get yesterday => 'Ayer';
+
+  @override
+  String get accountsTitle => 'Cuentas de Twilio';
+
+  @override
+  String get accountsSubtitle =>
+      'Cada cuenta suena y recibe mensajes en este dispositivo. Toca una cuenta para ver sus líneas.';
+
+  @override
+  String get addAccount => 'Añadir cuenta';
+
+  @override
+  String get addAccountTitle => 'Añadir una cuenta de Twilio';
+
+  @override
+  String get removeAccount => 'Eliminar cuenta';
+
+  @override
+  String removeAccountConfirmMessage(Object account) {
+    return '¿Eliminar $account de este dispositivo? Dejará de sonar y de recibir mensajes aquí, y su Account SID y su Auth Token se borrarán de este dispositivo.';
+  }
+
+  @override
+  String tooManyAccountsError(int max) {
+    return 'Puedes añadir como máximo $max cuentas de Twilio.';
+  }
+
+  @override
+  String newMessageOnAccountTitle(Object account) {
+    return 'Nuevo mensaje · $account';
+  }
+
+  @override
+  String get logOutAllConfirmMessage =>
+      'Esto elimina todas tus cuentas de Twilio (Account SID y Auth Token) de este dispositivo. Puedes volver a conectarte en cualquier momento.';
 }

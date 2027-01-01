@@ -40,12 +40,15 @@ export async function rtdbDelete(config: FirebaseConfig, path: string): Promise<
 export type FcmResult = 'sent' | 'unregistered' | 'failed';
 
 /**
- * Sends a silent/data-only push — the REST form of the message
- * callbackIncomingMessage sends through firebase-admin: high priority on Android,
- * `content-available` + priority 10 on APNs. 'unregistered' means FCM no longer
- * knows the token (uninstalled app / stale token) and it should be dropped.
+ * Sends an inbound-message push — the REST form of the message
+ * callbackIncomingMessage sends through firebase-admin: data-only at high
+ * priority on Android, `apns` (incomingMessagePush: an alert, or silent for older apps) on iOS.
+ * 'unregistered' means FCM no longer knows the token (uninstalled app / stale
+ * token) and it should be dropped.
  */
-export async function sendDataMessage(config: FirebaseConfig, token: string, data: Record<string, string>): Promise<FcmResult> {
+export async function sendDataMessage(
+    config: FirebaseConfig, token: string, data: Record<string, string>, apns: Record<string, unknown>,
+): Promise<FcmResult> {
     const accessToken = await googleAccessToken(config.account);
     const response = await fetch(`https://fcm.googleapis.com/v1/projects/${config.projectId}/messages:send`, {
         method: 'POST',
@@ -55,7 +58,7 @@ export async function sendDataMessage(config: FirebaseConfig, token: string, dat
                 token,
                 data,
                 android: { priority: 'HIGH' },
-                apns: { headers: { 'apns-priority': '10' }, payload: { aps: { 'content-available': 1 } } },
+                apns,
             },
         }),
     });

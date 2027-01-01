@@ -107,7 +107,8 @@ class MessagesScreenState extends State<MessagesScreen> {
     super.initState();
     _scrollController.addListener(_onScroll);
     // Show the last cached messages instantly (and offline), then refresh.
-    _messages.addAll(Provider.of<StorageService>(context, listen: false).messages);
+    _messages.addAll(Provider.of<StorageService>(context, listen: false)
+        .messagesFor(widget.twilioService.accountSid));
     _loadFirstPage();
     Provider.of<ContactsService>(context, listen: false).ensureLoaded();
   }
@@ -189,6 +190,12 @@ class MessagesScreenState extends State<MessagesScreen> {
         _key(openContact) == _key(message.phoneNumber);
   }
 
+  /// Swaps in the full copy of a message whose push only carried the start.
+  void replaceMessage(Message message) {
+    final index = _messages.indexWhere((m) => m.id == message.id);
+    if (index >= 0) setState(() => _messages[index] = message);
+  }
+
   Future<void> _loadFirstPage() async {
     setState(() {
       _loadingFirst = true;
@@ -206,7 +213,7 @@ class MessagesScreenState extends State<MessagesScreen> {
       });
       // Cache this page so recent messages are available offline next time.
       await Provider.of<StorageService>(context, listen: false)
-          .setMessages(page.messages);
+          .setMessages(widget.twilioService.accountSid, page.messages);
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -457,7 +464,8 @@ class MessagesScreenState extends State<MessagesScreen> {
   /// Re-persists the (now smaller) in-memory list so a deletion survives the
   /// next launch instead of the cache silently re-showing the removed message.
   Future<void> _persistMessages() =>
-      Provider.of<StorageService>(context, listen: false).setMessages(_messages);
+      Provider.of<StorageService>(context, listen: false)
+          .setMessages(widget.twilioService.accountSid, _messages);
 
   /// If the open thread has no messages left after a delete, drop back to the
   /// conversation list (its tile is gone too).

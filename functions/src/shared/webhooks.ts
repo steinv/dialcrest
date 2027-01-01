@@ -106,6 +106,13 @@ export interface DeviceRecord {
     subscription?: string | null;
     /** FCM registration token for incoming-SMS pushes. */
     fcmToken?: string | null;
+    /**
+     * True while this device is in vacation mode: it gets no incoming-SMS
+     * pushes. Kept server-side because on iOS the push is an alert the OS shows
+     * by itself — the app can no longer suppress it. Set by
+     * twilioRegisterMessagingDevice; older apps never send it.
+     */
+    muted?: boolean;
     /** Last time this device checked in (token mint / messaging registration). */
     lastSeen?: number;
 }
@@ -184,6 +191,12 @@ export function incomingCallIdentities(
 export interface MessagingTarget {
     fcmToken: string;
     removePath: string;
+    /**
+     * Whether iOS gets an alert push. Only for apps that report vacation mode
+     * server-side (their record has `muted`): older apps hide notifications in
+     * vacation mode on the device, which they can only do with the silent push.
+     */
+    alert: boolean;
 }
 
 /**
@@ -201,11 +214,13 @@ export function incomingMessageTargets(
 ): MessagingTarget[] {
     const targets = new Map<string, MessagingTarget>();
     for (const { uid, record } of entitled) {
-        if (record.fcmToken) targets.set(record.fcmToken, { fcmToken: record.fcmToken, removePath: dbPaths.device(accountSid, uid) });
+        if (record.fcmToken && record.muted !== true) {
+            targets.set(record.fcmToken, { fcmToken: record.fcmToken, removePath: dbPaths.device(accountSid, uid), alert: typeof record.muted === 'boolean' });
+        }
     }
     if (overrideLive(licenseOverride, now)) {
         for (const fcmToken of Object.keys(legacyTokens ?? {})) {
-            if (!targets.has(fcmToken)) targets.set(fcmToken, { fcmToken, removePath: dbPaths.messagingToken(accountSid, fcmToken) });
+            if (!targets.has(fcmToken)) targets.set(fcmToken, { fcmToken, removePath: dbPaths.messagingToken(accountSid, fcmToken), alert: false });
         }
     }
     return [...targets.values()];
@@ -254,13 +269,99 @@ export function emptyMessagingTwiml(): string {
 }
 
 /**
- * Data payload of the silent push sent to each of a tenant's devices for an
- * inbound SMS/MMS. accountSid rides along so a device in vacation mode can
- * recognize its own tenant and skip displaying the notification. The sender
- * travels as `sender`: FCM rejects `from` as a reserved data key.
+ * Data payload of the push sent to each of a tenant's devices for an inbound
+ * SMS/MMS. accountSid rides along so a device in vacation mode can recognize its
+ * own tenant and skip displaying the notification (Android, and older iOS apps).
+ * The sender travels as `sender`: FCM rejects `from` as a reserved data key.
  */
 export function incomingMessagePushData({ from, ...fields }: {
     accountSid: string; from: string; to: string; body: string; messageSid: string;
 }): Record<string, string> {
     return { dialcrest_type: 'incoming_message', ...fields, sender: from };
+}
+
+/** Characters of the message text shown in the iOS alert; the full text also rides in the data payload, and APNs caps the whole push at 4 KB. */
+export const ALERT_BODY_MAX_CHARS = 500;
+
+/**
+ * The APNs part of an inbound-message push: an alert iOS shows by itself. A
+ * silent (content-available) push is only handed to the app when iOS feels like
+ * it — never once the user has swiped the app away, and throttled in Low Power
+ * Mode — so texts went unnotified. Title is the sender without its channel
+ * prefix (`whatsapp:`); thread-id groups a conversation's alerts. Android ignores
+ * this block and keeps the data-only path.
+ */
+export function incomingMessageApns({ from, body }: { from: string; body: string }) {
+    const title = from.replace(/^whatsapp:/, '');
+    const chars = Array.from(body);
+    const alertBody = chars.length > ALERT_BODY_MAX_CHARS ? `${chars.slice(0, ALERT_BODY_MAX_CHARS).join('')}…` : body;
+    return {
+        headers: { 'apns-priority': '10', 'apns-push-type': 'alert' },
+        payload: { aps: { 'alert': { title, body: alertBody }, 'sound': 'default', 'thread-id': from } as Record<string, unknown> },
+    };
+}
+
+/**
+ * The APNs part of an inbound-message push for apps that predate the alert push
+ * (see MessagingTarget.alert): silent, so the app decides whether to show it.
+ */
+export function incomingMessageSilentApns() {
+    return {
+        headers: { 'apns-priority': '10' } as Record<string, string>,
+        payload: { aps: { 'content-available': 1 } as Record<string, unknown> },
+    };
+}
+
+/**
+ * Bytes the data fields and the aps block may take together. APNs refuses a
+ * push over 4096 bytes (FCM refuses to send it), FCM adds a few keys of its own,
+ * and on iOS the data fields travel in the same payload.
+ */
+export const PUSH_PAYLOAD_BUDGET = 3800;
+
+const utf8 = new TextEncoder();
+
+/** [text] cut to [chars] whole characters, with an ellipsis if anything was cut. */
+function cut(text: string, chars: number): string {
+    const all = Array.from(text);
+    return all.length <= chars ? text : `${all.slice(0, chars).join('')}…`;
+}
+
+/** The largest n in 0..max with fits(n), given fits is true up to some n and false after. */
+function longestFitting(max: number, fits: (n: number) => boolean): number {
+    let lo = 0;
+    let hi = max;
+    while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2);
+        if (fits(mid)) lo = mid; else hi = mid - 1;
+    }
+    return lo;
+}
+
+/**
+ * The data and APNs parts of an inbound-message push, sized to fit
+ * PUSH_PAYLOAD_BUDGET in bytes (not characters: Greek or Cyrillic text takes two
+ * bytes a character, emoji four). The text in the data payload is shortened
+ * first, then the alert's; `truncated` then tells the app to fetch the full text.
+ */
+export function incomingMessagePush(
+    fields: { accountSid: string; from: string; to: string; body: string; messageSid: string },
+    alert: boolean,
+) {
+    const length = Array.from(fields.body).length;
+    const build = (dataChars: number, alertChars: number) => {
+        const data = {
+            ...incomingMessagePushData({ ...fields, body: cut(fields.body, dataChars) }),
+            ...(dataChars < length ? { truncated: 'true' } : {}),
+        };
+        const apns = alert ? incomingMessageApns({ from: fields.from, body: cut(fields.body, alertChars) }) : incomingMessageSilentApns();
+        return { data, apns };
+    };
+    const fits = ({ data, apns }: ReturnType<typeof build>) =>
+        utf8.encode(JSON.stringify({ ...data, ...apns.payload })).length <= PUSH_PAYLOAD_BUDGET;
+    const alertChars = Math.min(length, ALERT_BODY_MAX_CHARS);
+    if (fits(build(length, alertChars))) return build(length, alertChars);
+    const dataChars = longestFitting(length, (n) => fits(build(n, alertChars)));
+    if (dataChars > 0 || fits(build(0, alertChars))) return build(dataChars, alertChars);
+    return build(0, longestFitting(alertChars, (n) => fits(build(0, n))));
 }

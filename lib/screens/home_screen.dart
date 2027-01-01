@@ -1,17 +1,20 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:twilio_voice/twilio_voice.dart';
 import '../l10n/generated/app_localizations.dart';
-import '../models/call.dart';
-import '../services/account_auth_service.dart';
+import '../services/account_removal.dart';
+import '../services/accounts_service.dart';
 import '../services/storage_service.dart';
 import '../services/twilio_service.dart';
 import '../services/subscription_service.dart';
 import '../services/contacts_service.dart';
 import '../widgets/dialer.dart';
 import '../widgets/notification_overlay.dart';
+import '../widgets/sign_out_gate.dart';
+import 'auth_screen.dart';
 import 'call_history_screen.dart';
 import 'messages_screen.dart';
 import 'onboarding_screen.dart';
@@ -27,8 +30,13 @@ class HomeScreen extends StatefulWidget {
 
 class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   int _selectedIndex = 0;
+  late final AccountsService _accounts;
+
+  /// The account whose lines the UI shows ([AccountsService.active]); the
+  /// others ring and get pushes in the background. Kept here rather than read
+  /// live, so it stays usable while a logout tears the accounts down.
   late TwilioService _twilioService;
-  late SubscriptionService _subscriptionService;
+  SubscriptionService get _subscriptionService => _accounts.subscription;
   bool _showNotification = false;
   String _notificationTitle = '';
   String _notificationBody = '';
@@ -48,19 +56,29 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   StreamSubscription<CallEvent>? _callEventsSub;
   Timer? _connectTimeout;
 
+  // The tab screens' keys. Replaced when another account is shown, so its
+  // screens start fresh instead of keeping the previous account's state.
+
   /// Lets the app bar's refresh button drive the call-history screen's reload.
-  final GlobalKey<CallHistoryScreenState> _callHistoryKey = GlobalKey();
+  GlobalKey<CallHistoryScreenState> _callHistoryKey = GlobalKey();
 
   /// Lets the app bar's refresh button drive the messages screen's reload.
-  final GlobalKey<MessagesScreenState> _messagesKey = GlobalKey();
+  GlobalKey<MessagesScreenState> _messagesKey = GlobalKey();
 
   /// Lets the app bar's logout button drive the settings screen's logout flow.
-  final GlobalKey<SettingsScreenState> _settingsKey = GlobalKey();
+  GlobalKey<SettingsScreenState> _settingsKey = GlobalKey();
 
-  /// The account's phone numbers, for the app bar's quick outgoing-number
-  /// switcher. Loaded once the Twilio service is up; empty until then, which
+  /// Each account's phone numbers (by account SID), for the app bar's quick
+  /// line switcher. Loaded once the services are up; empty until then, which
   /// just hides that button rather than showing an empty menu.
-  List<String> _outgoingNumbers = [];
+  Map<String, List<String>> _outgoingNumbers = {};
+
+  /// The accounts [_outgoingNumbers] was loaded for, to reload it only when
+  /// accounts are added or removed.
+  List<String> _loadedAccountSids = [];
+
+  /// The accounts the onboarding wizard was already offered for this session.
+  final Set<String> _onboardingOffered = {};
 
   /// Guards [_notifyIfContactsPermissionDenied] so it only fires once per app
   /// session, no matter how many times contacts get (re)loaded.
@@ -87,8 +105,8 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     Provider.of<ContactsService>(context, listen: false).removeListener(_onContactsChanged);
     _callEventsSub?.cancel();
     _connectTimeout?.cancel();
-    _twilioService.dispose();
-    _subscriptionService.dispose();
+    _accounts.removeListener(_onAccountsChanged);
+    _accounts.dispose();
     super.dispose();
   }
 
@@ -143,6 +161,7 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       // user who's never touched a contacts-dependent feature.
       final contactsService = Provider.of<ContactsService>(context, listen: false);
       if (contactsService.loaded) contactsService.load();
+      unawaited(Provider.of<AccountRemoval>(context, listen: false).retryPending());
     }
   }
 
@@ -163,93 +182,99 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   void _initializeTwilioService() {
     final storageService = Provider.of<StorageService>(context, listen: false);
+    _accounts = AccountsService(
+      storageService: storageService,
+      removal: Provider.of<AccountRemoval>(context, listen: false),
+    );
+    if (!storageService.hasCredentials()) return;
 
-    if (storageService.accountSid != null && storageService.authToken != null) {
-      // Bind the anonymous Firebase identity to this account so account-scoped
-      // RTDB reads/writes are authorized. ensureLinked skips the
-      // twilioLinkAccount call when the cached token already carries this
-      // account's claim — so the common case (main.dart already linked on
-      // startup) costs no function call — while still re-linking when the user
-      // has logged into a different Twilio account.
-      // Fire-and-forget: RTDB readers ensureLinked before their own access.
-      // Best-effort like the startup link in main.dart — swallow errors so a
-      // transient link failure (offline, functions error) doesn't escape as an
-      // uncaught async error; the recovery path in _runLink only handles
-      // FirebaseAuthException, not FirebaseFunctionsException.
-      unawaited(
-        AccountAuthService.instance
-            .ensureLinked(storageService.accountSid!, storageService.authToken!)
-            .catchError(
-              (Object e) => debugPrint('Skipping account link on init: $e'),
-            ),
-      );
-      _subscriptionService = SubscriptionService(
-        accountSid: storageService.accountSid!,
-        storageService: storageService,
-      );
-      _twilioService = TwilioService(
-        accountSid: storageService.accountSid!,
-        authToken: storageService.authToken!,
-        storageService: storageService,
-        entitlementProvider: () => _subscriptionService.currentEntitlement,
-        entitlementRecovery: _subscriptionService.recoverEntitlement,
-      );
-      // A verified purchase re-registers this device for calls and SMS
-      // notifications at once, instead of waiting for the next launch.
-      _subscriptionService.onEntitlementVerified =
-          () => unawaited(_twilioService.refreshRegistrations());
+    _accounts.onIncomingMessage = _showIncomingMessageNotification;
 
-      // Set up callbacks for incoming communications
-      _twilioService.onIncomingCall = (from) {
-        _showIncomingCallNotification(from);
-      };
+    // A notification was tapped (app was backgrounded/killed) — no banner
+    // moment, just show its account and open the conversation directly. The
+    // native/local notification payloads don't carry the SID or the local
+    // number, so this message gets a synthetic id and is reconciled by the
+    // refresh() below.
+    _accounts.onOpenConversation = (account, from, body) async {
+      await _accounts.setActive(account.accountSid);
+      if (!mounted) return;
+      _handleIncomingMessage(_incomingMessage(from, body, '', ''));
+    };
 
-      _twilioService.onIncomingMessage = (from, body, messageSid, to) {
-        _showIncomingMessageNotification(from, body, messageSid, to);
-      };
+    // A missed-call notification was tapped — land on the called account's
+    // call history, reloaded in case that tab was already showing.
+    _accounts.onOpenCallHistory = (account) async {
+      if (account != null) await _accounts.setActive(account.accountSid);
+      if (!mounted) return;
+      _callHistoryKey.currentState?.refresh();
+      setState(() {
+        _showNotification = false;
+        _selectedIndex = 1; // Call history tab
+        _selectedContact = null;
+        _selectedChannel = null;
+      });
+    };
 
-      // A notification was tapped (app was backgrounded/killed) — no banner
-      // moment, just open the conversation directly. The native/local
-      // notification payloads don't carry the SID or the local number, so this
-      // message gets a synthetic id and is reconciled by the refresh() below.
-      _twilioService.onOpenConversation = (from, body) {
-        _handleIncomingMessage(_incomingMessage(from, body, '', ''));
-      };
+    _accounts.start();
+    _twilioService = _accounts.active!;
+    _accounts.addListener(_onAccountsChanged);
+    _loadOutgoingNumbers();
+    _maybeShowOnboarding();
+  }
 
-      // A missed-call notification was tapped — land on the call history,
-      // reloaded in case that tab was already showing.
-      _twilioService.onOpenCallHistory = () {
-        if (!mounted) return;
-        _callHistoryKey.currentState?.refresh();
-        setState(() {
-          _showNotification = false;
-          _selectedIndex = 1; // Call history tab
-          _selectedContact = null;
-          _selectedChannel = null;
-        });
-      };
-
-      _loadOutgoingNumbers();
-      _maybeShowOnboarding(storageService);
+  /// Follows the accounts: another one shown (picked in the line switcher or
+  /// Settings, a notification for it tapped, one added, or the shown one
+  /// removed), accounts added or removed, or their names fetched.
+  void _onAccountsChanged() {
+    // Accounts disappear one by one during a sign-out; wait for the result.
+    if (!mounted || _accounts.signingOut) return;
+    final active = _accounts.active;
+    // None left: SignOutGate goes back to the sign-in screen.
+    if (active == null) return;
+    if (active != _twilioService) {
+      _showAccount(active);
+    } else {
+      setState(() {});
     }
+    final sids = _accounts.services.map((s) => s.accountSid).toList();
+    if (!listEquals(sids, _loadedAccountSids)) _loadOutgoingNumbers();
+  }
+
+  /// Shows [account]'s lines: its screens start over, without any open thread.
+  void _showAccount(TwilioService account) {
+    setState(() {
+      _twilioService = account;
+      _callHistoryKey = GlobalKey();
+      _messagesKey = GlobalKey();
+      _settingsKey = GlobalKey();
+      _selectedContact = null;
+      _selectedChannel = null;
+    });
+    // The WhatsApp affordances follow the account's configured number.
+    unawaited(account.refreshWhatsappCapability().then((_) {
+      if (mounted) setState(() {});
+    }));
+    _maybeShowOnboarding();
   }
 
   /// Shows the first-run onboarding wizard once per account on this device, for
-  /// a brand-new user who hasn't finished (or skipped) it yet. Pushed after the
-  /// first frame — HomeScreen builds behind it, so it's ready the moment the
-  /// wizard is finished/skipped. Reuses the existing [_twilioService] and
-  /// [_subscriptionService] instances.
-  void _maybeShowOnboarding(StorageService storageService) {
-    final accountSid = storageService.accountSid;
-    if (accountSid == null) return;
-    if (storageService.getOnboardingCompleted(accountSid)) return;
+  /// an account whose wizard wasn't finished (or skipped) yet — a brand-new
+  /// user, or an account just added. Pushed after the first frame — HomeScreen
+  /// builds behind it, so it's ready the moment the wizard is finished/skipped.
+  /// Reuses the shown account's [_twilioService] and the shared
+  /// [_subscriptionService].
+  void _maybeShowOnboarding() {
+    final storageService = Provider.of<StorageService>(context, listen: false);
+    final account = _twilioService;
+    if (storageService.getOnboardingCompleted(account.accountSid)) return;
+    if (!_onboardingOffered.add(account.accountSid)) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       Navigator.of(context).push(
         MaterialPageRoute(
           fullscreenDialog: true,
           builder: (_) => OnboardingScreen(
-            twilioService: _twilioService,
+            twilioService: account,
             subscriptionService: _subscriptionService,
           ),
         ),
@@ -257,23 +282,46 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     });
   }
 
-  /// Loads the account's phone numbers for the app bar's quick outgoing-number
-  /// switcher. Waits for the startup caller-id resolution first, so the menu's
-  /// checkmark reflects the actually-resolved current number rather than a
-  /// still-blank one.
+  /// Loads every account's phone numbers for the app bar's quick line
+  /// switcher. Waits for each account's startup caller-id resolution first, so
+  /// the menu's checkmark reflects the actually-resolved current number rather
+  /// than a still-blank one.
   Future<void> _loadOutgoingNumbers() async {
+    final services = _accounts.services;
+    _loadedAccountSids = services.map((s) => s.accountSid).toList();
+    final loaded = await Future.wait(services.map((service) async {
+      try {
+        await service.ensureCurrentPhoneNumberResolved();
+        return MapEntry(service.accountSid, await service.getPhoneNumbers() ?? <String>[]);
+      } catch (e) {
+        debugPrint('Error loading ${service.accountSid}\'s numbers for the line switcher: $e');
+        return MapEntry(service.accountSid, <String>[]);
+      }
+    }));
+    if (!mounted) return;
+    setState(() => _outgoingNumbers = Map.fromEntries(loaded));
+    // Evaluate whether the configured number is a WhatsApp sender so the
+    // WhatsApp affordances (un)hide. Best-effort; refreshes the UI when done.
     try {
-      await _twilioService.ensureCurrentPhoneNumberResolved();
-      final numbers = await _twilioService.getPhoneNumbers();
-      if (!mounted) return;
-      setState(() => _outgoingNumbers = numbers ?? []);
-      // Evaluate whether the configured number is a WhatsApp sender so the
-      // WhatsApp affordances (un)hide. Best-effort; refreshes the UI when done.
       await _twilioService.refreshWhatsappCapability();
       if (mounted) setState(() {});
     } catch (e) {
-      debugPrint('Error loading outgoing numbers for quick switcher: $e');
+      debugPrint('Error refreshing WhatsApp capability: $e');
     }
+  }
+
+  /// Switches to [number] on [account] from the app bar's line switcher:
+  /// shows that account if it isn't shown yet, then makes [number] its
+  /// caller id.
+  Future<void> _switchLine((String, String) line) async {
+    final (accountSid, number) = line;
+    final account = _accounts.service(accountSid);
+    if (account == null) return;
+    if (account != _twilioService) {
+      await _accounts.setActive(accountSid);
+      await account.ensureCurrentPhoneNumberResolved();
+    }
+    await _switchOutgoingNumber(number);
   }
 
   /// Switches the outgoing caller-id number from the app bar's quick switcher.
@@ -305,26 +353,6 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
   }
 
-  void _showIncomingCallNotification(String from) {
-    final contactName =
-        Provider.of<ContactsService>(
-          context,
-          listen: false,
-        ).getContactName(from) ??
-        from;
-    final l10n = AppLocalizations.of(context)!;
-
-    setState(() {
-      _showNotification = true;
-      _isCallNotification = true;
-      _notificationTitle = l10n.incomingCallTitle;
-      _notificationBody = l10n.incomingCallBody(contactName);
-      _notificationAction = () {
-        _handleIncomingCall(from);
-      };
-    });
-  }
-
   /// Builds a [Message] for an inbound push. Keyed by the real Twilio SID so it
   /// dedups against the same message when it later arrives via a REST refresh
   /// (which also uses the SID as the id); falls back to a synthetic id only when
@@ -347,20 +375,50 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     );
   }
 
+  /// Fetches a message its push had to shorten and puts the full text wherever
+  /// the shortened one is shown. Null if it can't be fetched; the next refresh
+  /// of the list brings it then.
+  Future<Message?> _loadFullMessage(TwilioService account, String messageSid) async {
+    try {
+      final message = await account.getMessage(messageSid);
+      if (!mounted) return message;
+      await Provider.of<StorageService>(context, listen: false)
+          .replaceMessage(account.accountSid, message);
+      if (mounted && account == _twilioService) {
+        _messagesKey.currentState?.replaceMessage(message);
+      }
+      return message;
+    } catch (e) {
+      debugPrint('Could not load the full text of $messageSid: $e');
+      return null;
+    }
+  }
+
+  /// An incoming text on [account] while the app is in the foreground.
   void _showIncomingMessageNotification(
-      String from, String body, String messageSid, String to) {
-    final message = _incomingMessage(from, body, messageSid, to);
+      TwilioService account, String from, String body, String messageSid, String to,
+      {required bool truncated}) {
+    var message = _incomingMessage(from, body, messageSid, to);
+    if (truncated && messageSid.isNotEmpty) {
+      unawaited(_loadFullMessage(account, messageSid).then((full) {
+        // A later tap on the banner stores the message again.
+        if (full != null) message = full;
+      }));
+    }
     // Persist to the offline cache unconditionally so an incoming message is
     // never lost, whichever tab is active — MessagesScreen is only mounted on
     // the Messages tab, so its live-insert path below can't be relied on to
-    // save it. Scoped to the selected outgoing number to mirror the REST list;
-    // addMessage upserts by id, so the live insert below won't duplicate it.
-    if (_twilioService.matchesCurrentNumber(message)) {
-      Provider.of<StorageService>(context, listen: false).addMessage(message);
+    // save it. Scoped to the account's selected outgoing number to mirror the
+    // REST list; addMessage upserts by id, so the live insert below won't
+    // duplicate it.
+    if (account.matchesCurrentNumber(message)) {
+      Provider.of<StorageService>(context, listen: false)
+          .addMessage(account.accountSid, message);
     }
     // If the user is already viewing this person's thread, drop the message
     // straight into it in real time instead of interrupting with a banner.
-    if (_messagesKey.currentState?.addIncomingMessage(message) ?? false) {
+    if (account == _twilioService &&
+        (_messagesKey.currentState?.addIncomingMessage(message) ?? false)) {
       return;
     }
 
@@ -376,33 +434,18 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     setState(() {
       _showNotification = true;
       _isCallNotification = false;
-      _notificationTitle = AppLocalizations.of(context)!.newMessageTitle;
+      // With several accounts, say which one the text came in on.
+      _notificationTitle = _accounts.services.length > 1
+          ? AppLocalizations.of(context)!
+              .newMessageOnAccountTitle(_accounts.displayName(account.accountSid))
+          : AppLocalizations.of(context)!.newMessageTitle;
       _notificationBody =
           '$contactName: ${body.length > 30 ? '${body.substring(0, 30)}...' : body}';
-      _notificationAction = () {
+      _notificationAction = () async {
+        await _accounts.setActive(account.accountSid);
+        if (!mounted) return;
         _handleIncomingMessage(message);
       };
-    });
-  }
-
-  void _handleIncomingCall(String from) {
-    // In a real implementation, this would answer the call
-    final storageService = Provider.of<StorageService>(context, listen: false);
-
-    // Add to call history
-    final call = PhoneCall(
-      id: UniqueKey().toString(),
-      phoneNumber: from,
-      timestamp: DateTime.now(),
-      isIncoming: true,
-      isMissed: false,
-    );
-
-    storageService.addCall(call);
-
-    setState(() {
-      _showNotification = false;
-      _selectedIndex = 1; // Switch to call history tab
     });
   }
 
@@ -411,7 +454,7 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
     // Persist to the offline cache. addMessage upserts by id, so this is a
     // no-op duplicate when the foreground path already inserted this same SID.
-    storageService.addMessage(message);
+    storageService.addMessage(_twilioService.accountSid, message);
     // If the Messages tab is already open (on this or another conversation),
     // switching _selectedIndex/_selectedContact below won't recreate
     // MessagesScreen, so it wouldn't otherwise pick up the new message.
@@ -763,6 +806,17 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
+    return SignOutGate(
+      accounts: _accounts,
+      onSignedOut: () => Navigator.of(context).pushAndRemoveUntil(
+        MaterialPageRoute(builder: (_) => const AuthScreen()),
+        (route) => false,
+      ),
+      child: _buildScaffold(context),
+    );
+  }
+
+  Widget _buildScaffold(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
         leading: (_selectedIndex == 2 && _selectedContact != null)
@@ -855,29 +909,44 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
   }
 
-  /// Quick outgoing-number switcher for the app bar: a button showing the
-  /// current caller-id number that expands into a menu of the account's other
-  /// numbers when tapped. Hidden on the Settings tab, which already has the
-  /// full picker, and while there's only zero/one number to choose from.
+  /// Quick line switcher for the app bar: a button showing the current
+  /// caller-id number that expands into a menu of every account's numbers —
+  /// grouped under each account's name when there are several. Picking a
+  /// number of another account shows that account. Hidden on the Settings
+  /// tab, which already has the full picker, and while there's only zero/one
+  /// line to choose from.
   List<Widget> _buildOutgoingNumberSwitcher() {
-    if (_selectedIndex == 3 || _outgoingNumbers.length < 2) return [];
+    final lineCount = _outgoingNumbers.values.fold<int>(0, (n, numbers) => n + numbers.length);
+    if (_selectedIndex == 3 || lineCount < 2) return [];
     final current = _twilioService.currentPhoneNumber;
     final l10n = AppLocalizations.of(context)!;
+    final grouped = _outgoingNumbers.length > 1;
     return [
-      PopupMenuButton<String>(
+      PopupMenuButton<(String, String)>(
         tooltip: current != null
             ? l10n.switchOutgoingNumberTooltipWithCurrent(current)
             : l10n.switchOutgoingNumberTooltip,
-        onSelected: _switchOutgoingNumber,
-        itemBuilder: (context) => _outgoingNumbers
-            .map(
-              (number) => CheckedPopupMenuItem<String>(
-                value: number,
-                checked: number == current,
-                child: Text(number),
-              ),
-            )
-            .toList(),
+        onSelected: _switchLine,
+        itemBuilder: (context) => [
+          for (final service in _accounts.services)
+            if ((_outgoingNumbers[service.accountSid] ?? []).isNotEmpty) ...[
+              if (grouped)
+                PopupMenuItem<(String, String)>(
+                  enabled: false,
+                  height: 32,
+                  child: Text(
+                    _accounts.displayName(service.accountSid),
+                    style: Theme.of(context).textTheme.labelMedium,
+                  ),
+                ),
+              for (final number in _outgoingNumbers[service.accountSid]!)
+                CheckedPopupMenuItem<(String, String)>(
+                  value: (service.accountSid, number),
+                  checked: service == _twilioService && number == current,
+                  child: Text(number),
+                ),
+            ],
+        ],
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 8),
           child: Row(
@@ -980,6 +1049,7 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       case 3:
         return SettingsScreen(
           key: _settingsKey,
+          accountsService: _accounts,
           twilioService: _twilioService,
           subscriptionService: _subscriptionService,
         );

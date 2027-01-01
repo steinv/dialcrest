@@ -9,8 +9,6 @@ import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:firebase_storage/firebase_storage.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart';
-import 'package:flutter_local_notifications/flutter_local_notifications.dart' hide Message;
 import 'package:intl/intl.dart';
 import 'package:dialcrest/dto/IncomingPhoneNumbers.dart';
 import 'package:dialcrest/services/review_account_shim.dart';
@@ -21,8 +19,11 @@ import '../../models/message.dart';
 import '../l10n/generated/app_localizations.dart';
 import '../l10n/generated/app_localizations_en.dart';
 import 'account_auth_service.dart';
+import 'device_setup.dart';
+import 'registration_guard.dart';
 import 'storage_service.dart';
 import 'store_demo.dart';
+import 'voice_token_lock.dart';
 
 /// Looks up the localized strings for the device's current locale without a
 /// [BuildContext] (this file is a plain service, not a widget) — falls back
@@ -273,43 +274,6 @@ class TwilioService {
   /// [_initializeClient] and awaited by any reader that needs an up-to-date value.
   Future<void>? _advancedNumberConfigResolved;
 
-  // Callbacks for incoming communications
-  Function(String from)? onIncomingCall;
-
-  /// Fires while the app is foregrounded and a text arrives — updates the open
-  /// conversation list/thread live and drives the in-app [NotificationOverlay]
-  /// banner. On iOS it comes from [FirebaseMessaging.onMessage]; on Android the
-  /// app's own FirebaseMessagingService handles the push natively (so
-  /// onMessage never reaches Dart there) and forwards it over
-  /// [_incomingMessageChannel] as `onForegroundMessage` while the app is resumed.
-  Function(String from, String body, String messageSid, String to)?
-      onIncomingMessage;
-
-  /// Fires when the user taps a system/local notification for an incoming
-  /// text (app was backgrounded or fully killed) and the conversation should
-  /// just be opened directly — no banner moment, unlike [onIncomingMessage].
-  Function(String from, String body)? onOpenConversation;
-
-  /// Fires when the user taps a missed-call notification. iOS only: those are
-  /// twilio_voice's local notifications, routed here by AppDelegate.swift. On
-  /// Android the missed-call notification belongs to the system dialer.
-  void Function()? onOpenCallHistory;
-
-  /// Android equivalent of `FirebaseMessaging.onMessage` (`onForegroundMessage`)
-  /// and `getInitialMessage()`/`onMessageOpenedApp` — see
-  /// IncomingMessageFcmHandler.kt/MainActivity.kt.
-  static const _incomingMessageChannel =
-      MethodChannel('be.peblet.twilio_phone/incoming_message');
-
-  /// iOS only in practice: shows/detects taps on the local notification built
-  /// from the silent/data-only FCM push while backgrounded/terminated (see
-  /// _firebaseMessagingBackgroundHandler in main.dart). Unused on Android,
-  /// where IncomingMessageFcmHandler.kt shows a native notification instead.
-  final FlutterLocalNotificationsPlugin _localNotifications =
-      FlutterLocalNotificationsPlugin();
-
-  StreamSubscription<RemoteMessage>? _onMessageSubscription;
-
   /// How long a completed twilioRegister run stays valid before being redone.
   /// Registration is idempotent server-side, but re-running it walks every
   /// Twilio API involved (push credentials, TwiML app, all incoming numbers),
@@ -326,12 +290,6 @@ class TwilioService {
   DateTime? _cachedAccessTokenExpiry;
   static const _accessTokenTtl = Duration(seconds: 600);
   static const _accessTokenRefreshBuffer = Duration(seconds: 60);
-
-  // FCM rotates the device token occasionally (token TTL, app reinstall/data
-  // clear, restore to a new device, etc). Without re-pushing it to Twilio via
-  // setTokens(), the old binding just silently stops receiving incoming-call
-  // pushes, so re-register whenever it fires instead of only at app startup.
-  StreamSubscription<String>? _tokenRefreshSubscription;
 
   /// Returns the store entitlement fields to attach to twilioAccessToken (empty
   /// for a device that never purchased). Injected rather than reaching into
@@ -354,164 +312,69 @@ class TwilioService {
     this.entitlementRecovery,
   }) : _storageService = storageService {
     _initializeClient();
-    _tokenRefreshSubscription = FirebaseMessaging.instance.onTokenRefresh.listen((_) {
-      _registerVoice();
-      _registerMessagingDevice();
-    });
     _initializeIncomingMessageHandling();
   }
 
-  void dispose() {
-    _tokenRefreshSubscription?.cancel();
-    _onMessageSubscription?.cancel();
+  /// Re-registers this device's rotated push token with Twilio Voice (via a
+  /// fresh setTokens) and, for a rotated FCM token, with the backend's device
+  /// record. Called by [AccountsService], which watches the tokens for every
+  /// account. [messaging] is false for a rotated iOS VoIP (PushKit) token,
+  /// which only Voice uses.
+  void onPushTokenRotated({bool messaging = true}) {
+    _registerVoice();
+    if (messaging) _registerMessagingDevice();
   }
 
-  /// Sets up everything needed to notify the user of an incoming text: asks
-  /// for notification permission, registers this device's FCM token so the
-  /// twilioIncomingMessage webhook can reach it, and wires up both the
-  /// foreground live-update/banner path (onIncomingMessage) and the
-  /// "tap a notification to open the conversation" path (onOpenConversation,
-  /// covering a cold start and an already-running tap on both platforms), plus
-  /// the missed-call tap (onOpenCallHistory).
-  ///
-  /// The tap handling comes first: the permission request and device
-  /// registration below involve network round-trips, and a cold start from a
-  /// tapped notification shouldn't sit on the dialer while they run.
+  /// Every registration runs through this, so none can land after the account
+  /// was removed.
+  final RegistrationGuard _registrations = RegistrationGuard();
+
+  void dispose() => unawaited(_registrations.close());
+
+  /// Registers this device's FCM token so the twilioIncomingMessage webhook
+  /// can reach it for this account. The pushes themselves — and taps on their
+  /// notifications — arrive app-wide and are routed to the right account by
+  /// [AccountsService].
   Future<void> _initializeIncomingMessageHandling() async {
-    try {
-      // iOS only: initialize() throws on Android without Android settings, which
-      // used to abort everything below — including the native channel Android's
-      // notification taps arrive on.
-      if (Platform.isIOS) {
-        await _localNotifications.initialize(
-          settings: const InitializationSettings(iOS: DarwinInitializationSettings()),
-          onDidReceiveNotificationResponse: (details) =>
-              _handleNotificationPayload(details.payload),
-        );
-        final launchDetails = await _localNotifications.getNotificationAppLaunchDetails();
-        if (launchDetails?.didNotificationLaunchApp == true) {
-          _handleNotificationPayload(launchDetails!.notificationResponse?.payload);
-        }
-      }
-
-      _onMessageSubscription = FirebaseMessaging.onMessage.listen(_handleForegroundMessage);
-
-      _incomingMessageChannel.setMethodCallHandler((call) async {
-        switch (call.method) {
-          case 'onIncomingMessage':
-            _handleNativeExtras(call.arguments);
-          case 'onForegroundMessage':
-            // The native side falls back to a system notification unless this is true.
-            return _handleNativeForegroundMessage(call.arguments);
-          case 'onOpenCallHistory':
-            // AppDelegate keeps the tap pending for getInitialOpenCallHistory unless this is true.
-            final handler = onOpenCallHistory;
-            handler?.call();
-            return handler != null;
-        }
-        return null;
-      });
-      final initialExtras = await _incomingMessageChannel
-          .invokeMethod<Map<Object?, Object?>>('getInitialIncomingMessage');
-      _handleNativeExtras(initialExtras);
-      if (Platform.isIOS) {
-        final openCallHistory = await _incomingMessageChannel
-            .invokeMethod<bool>('getInitialOpenCallHistory');
-        if (openCallHistory == true) onOpenCallHistory?.call();
-      }
-    } catch (e, stackTrace) {
-      debugPrint('Error initializing notification-tap handling: $e');
-      debugPrintStack(stackTrace: stackTrace);
-    }
-
     try {
       // For a brand-new user the onboarding wizard owns the notification-permission
       // prompt (see requestNotificationPermission), so don't fire one at launch
-      // before it's been explained. Everything else here still runs — device-token
-      // registration and the listeners — so once the wizard (or a later launch)
-      // grants permission, incoming pushes are delivered without further setup.
+      // before it's been explained. Device-token registration still runs, so
+      // once the wizard (or a later launch) grants permission, incoming pushes
+      // are delivered without further setup.
       if (_storageService.getOnboardingCompleted(accountSid)) {
-        await FirebaseMessaging.instance.requestPermission();
+        await DeviceSetup.instance.requestNotifications();
       }
-      await _registerMessagingDevice();
     } catch (e, stackTrace) {
-      debugPrint('Error initializing incoming-message handling: $e');
+      debugPrint('Error requesting notification permission: $e');
       debugPrintStack(stackTrace: stackTrace);
     }
-  }
-
-  void _handleForegroundMessage(RemoteMessage message) {
-    if (message.data['dialcrest_type'] != 'incoming_message') return;
-    if (isVacationMode) return;
-    onIncomingMessage?.call(
-      message.data['sender'] ?? '',
-      message.data['body'] ?? '',
-      message.data['messageSid'] ?? '',
-      message.data['to'] ?? '',
-    );
-  }
-
-  /// Android's [_handleForegroundMessage]: an incoming-message push that
-  /// IncomingMessageFcmHandler.kt forwarded because the app is resumed. Returns
-  /// whether it was taken (or deliberately suppressed by vacation mode); false
-  /// — no UI listening yet — makes the native side post the system notification.
-  bool _handleNativeForegroundMessage(Object? arguments) {
-    if (isVacationMode) return true;
-    final handler = onIncomingMessage;
-    if (handler == null || arguments is! Map) return false;
-    final from = arguments['from'] as String?;
-    if (from == null || from.isEmpty) return false;
-    handler(
-      from,
-      (arguments['body'] as String?) ?? '',
-      (arguments['messageSid'] as String?) ?? '',
-      (arguments['to'] as String?) ?? '',
-    );
-    return true;
-  }
-
-  /// Extras from a tapped [IncomingMessageFcmHandler] Android notification,
-  /// forwarded either at cold start or live via MainActivity.onNewIntent.
-  void _handleNativeExtras(Map<Object?, Object?>? extras) {
-    if (extras == null) return;
-    final from = extras['from'] as String?;
-    if (from == null) return;
-    onOpenConversation?.call(from, (extras['body'] as String?) ?? '');
-  }
-
-  /// A tapped iOS local notification, built by _firebaseMessagingBackgroundHandler
-  /// (main.dart) with a JSON-encoded {from, body} payload.
-  void _handleNotificationPayload(String? payload) {
-    if (payload == null) return;
-    try {
-      final decoded = jsonDecode(payload) as Map<String, dynamic>;
-      final from = decoded['from'] as String?;
-      if (from == null) return;
-      onOpenConversation?.call(from, (decoded['body'] as String?) ?? '');
-    } catch (e) {
-      debugPrint('Error decoding notification payload: $e');
-    }
+    await _registerMessagingDevice();
   }
 
   /// Registers (or refreshes) this device's FCM token with the backend so
   /// twilioIncomingMessage's webhook can push incoming-SMS notifications to
   /// it. Independent of _registerVoice()/setTokens(), which only registers
   /// the token with Twilio itself for Voice pushes.
-  Future<void> _registerMessagingDevice() async {
+  Future<void> _registerMessagingDevice() => _registrations.run(() async {
     try {
       final token = await FirebaseMessaging.instance.getToken();
-      if (token == null) return;
+      if (token == null || _registrations.isClosed) return;
       await _callWithIdentityRecovery('twilioRegisterMessagingDevice', {
         'accountSid': accountSid,
         // Required: the backend only registers a device for an account whose
         // Auth Token it can verify (pushes carry the message text).
         'authToken': authToken,
         'fcmToken': token,
+        // Vacation mode: the backend leaves this device out of incoming-SMS
+        // pushes. Needed on iOS, where the push is an alert the OS shows by
+        // itself, so the app can't suppress it locally.
+        'muted': isVacationMode,
       });
     } catch (e) {
       debugPrint('Error registering messaging device: $e');
     }
-  }
+  });
 
   /// Verifies a Twilio Account SID / Auth Token pair against the Twilio REST API
   /// without any of the constructor's voice-registration side effects. Fetches
@@ -547,17 +410,25 @@ class TwilioService {
   }
 
   /// https://pub.dev/packages/twilio_voice/example
+  /// The account's friendly name in Twilio, to tell accounts apart in the UI,
+  /// or null if it can't be fetched (offline) or is empty.
+  Future<String?> fetchAccountName() async {
+    try {
+      final response = await _dio.get('https://api.twilio.com/2010-04-01/Accounts/$accountSid.json');
+      final name = (response.data as Map<String, dynamic>)['friendly_name'] as String?;
+      return (name == null || name.trim().isEmpty) ? null : name.trim();
+    } catch (e) {
+      debugPrint('Could not fetch the name of $accountSid: $e');
+      return null;
+    }
+  }
+
   void _initializeClient() {
     // Set up basic auth for Twilio API
     final credentials = '$accountSid:$authToken';
     final encodedCredentials = base64.encode(utf8.encode(credentials));
     _dio.options.headers['authorization'] = 'Basic $encodedCredentials';
     _dio.options.baseUrl = 'https://api.twilio.com/2010-04-01/Accounts/$accountSid';
-
-    // Ensure the Android ConnectionService PhoneAccount is registered and enabled
-    // so calls integrate with the system dialer (and the "PhoneAccount is not
-    // enabled" warning goes away). Runs independently of the network calls below.
-    _ensurePhoneAccount();
 
     // Register this device with Twilio Voice independently of caller-id
     // resolution below: this is what runs twilioRegister server-side (push
@@ -684,12 +555,10 @@ class TwilioService {
   /// so this re-runs registration here to wire pushes up immediately rather than
   /// waiting for the next launch. Returns whether notifications ended up allowed.
   Future<bool> requestNotificationPermission() async {
-    final settings = await FirebaseMessaging.instance.requestPermission();
+    final granted = await DeviceSetup.instance.requestNotifications();
     await _registerMessagingDevice();
     await _registerVoice();
-    final status = settings.authorizationStatus;
-    return status == AuthorizationStatus.authorized ||
-        status == AuthorizationStatus.provisional;
+    return granted;
   }
 
   /// Whether this Android device is set up to actually ring for incoming calls:
@@ -709,33 +578,13 @@ class TwilioService {
   /// before that flips to true.
   Future<bool> ensureCallingAccountEnabled() async {
     final platform = TwilioVoicePlatform.instance;
-    final missing = await _ensurePhoneAccountPermissions();
+    final missing = await DeviceSetup.instance.ensurePhonePermissions();
     if (missing.isNotEmpty) return false;
     await platform.registerPhoneAccount();
     if (!await platform.isPhoneAccountEnabled()) {
       await platform.openPhoneAccountSettings();
     }
     return platform.isPhoneAccountEnabled();
-  }
-
-  /// Requests the two Android permissions [registerPhoneAccount] itself
-  /// needs — READ_PHONE_STATE and READ_PHONE_NUMBERS
-  Future<List<String>> _ensurePhoneAccountPermissions() async {
-    final platform = TwilioVoicePlatform.instance;
-
-    if (!await platform.hasReadPhoneStatePermission()) {
-      await platform.requestReadPhoneStatePermission();
-    }
-    if (!await platform.hasReadPhoneNumbersPermission()) {
-      await platform.requestReadPhoneNumbersPermission();
-    }
-    final hasPhoneState = await platform.hasReadPhoneStatePermission();
-    final hasPhoneNumbers = await platform.hasReadPhoneNumbersPermission();
-
-    return [
-      if (!hasPhoneState) 'Phone state',
-      if (!hasPhoneNumbers) 'Phone numbers',
-    ];
   }
 
   /// Requests CALL_PHONE and microphone access — a no-op for whichever is
@@ -761,40 +610,6 @@ class TwilioService {
     ];
   }
 
-  /// Registers the ConnectionService PhoneAccount and, if it is registered but
-  /// not yet enabled, opens system settings so the user can flip the toggle.
-  /// Android requires this one-time manual step for security; afterwards the
-  /// "PhoneAccount is not enabled" warning no longer fires.
-  Future<void> _ensurePhoneAccount() async {
-    try {
-      // For a brand-new user the onboarding wizard owns phone-account setup end
-      // to end — it explains and requests the READ_PHONE_STATE/READ_PHONE_NUMBERS
-      // permissions, registers the account, and opens the "Calling accounts"
-      // screen — so this startup path must stay completely silent (no permission
-      // prompt, no navigation) until onboarding is finished. makeCall() still
-      // performs the same setup on demand if they skip the wizard, and the next
-      // launch after onboarding runs this normally.
-      if (!_storageService.getOnboardingCompleted(accountSid)) return;
-
-      final missingPermissions = await _ensurePhoneAccountPermissions();
-      // This runs silently at startup (no UI to explain a permission
-      // prompt), so only bail out on the two permissions registerPhoneAccount
-      // itself needs. CALL_PHONE/Microphone are only requested once the user
-      // actually places a call — makeCall() requests and reports those with a
-      // proper message at that point.
-      if (missingPermissions.isNotEmpty) {
-        debugPrint('Skipping phone account setup: required permissions were denied.');
-        return;
-      }
-      await TwilioVoicePlatform.instance.registerPhoneAccount();
-      if (!await TwilioVoicePlatform.instance.isPhoneAccountEnabled()) {
-        await TwilioVoicePlatform.instance.openPhoneAccountSettings();
-      }
-    } catch (e) {
-      debugPrint('Error ensuring phone account is enabled: $e');
-    }
-  }
-
   /// Ensures push credentials exist in the user's Twilio account, mints a Voice
   /// access token server-side, and registers this device's FCM token with Twilio
   /// so it can receive incoming-call pushes (and place outgoing calls).
@@ -806,18 +621,19 @@ class TwilioService {
   /// and FCM token refreshes, not just the moment the switch is flipped. It
   /// never touches account-level Twilio config, so every other client
   /// sharing this Twilio account keeps ringing and getting notified as normal.
-  Future<void> _registerVoice() async {
+  Future<void> _registerVoice() => _registrations.run(() async {
     try {
       await _registerIfNeeded();
       if (isVacationMode) return;
       final accessToken = await _accessToken();
       final deviceToken = await FirebaseMessaging.instance.getToken();
-      await TwilioVoicePlatform.instance.setTokens(accessToken: accessToken, deviceToken: deviceToken);
+      if (_registrations.isClosed) return;
+      await VoiceTokenLock.instance.register(accessToken: accessToken, deviceToken: deviceToken);
     } catch (e, stackTrace) {
       debugPrint('Error registering Twilio Voice: $e');
       debugPrintStack(stackTrace: stackTrace);
     }
-  }
+  });
 
   /// Whether this device is paused from receiving incoming-call pushes. Purely
   /// a local, per-device setting — see [setVacationMode].
@@ -835,6 +651,9 @@ class TwilioService {
   /// opened). Outgoing calls and texts from this device are unaffected too.
   Future<void> setVacationMode(bool vacationMode) async {
     await _storageService.setVacationMode(accountSid, vacationMode);
+    // Tell the backend (muted), which stops or resumes this device's
+    // incoming-SMS pushes. Best-effort: offline, the next launch re-syncs it.
+    await _registerMessagingDevice();
     if (vacationMode) {
       try {
         final accessToken = await _accessToken();
@@ -848,21 +667,31 @@ class TwilioService {
     }
   }
 
-  /// Takes this device off the line at logout, so the logged-out phone stops
-  /// ringing and receiving the line's messages: unregisters its Voice push
-  /// binding (already gone in vacation mode), then deletes its device record —
-  /// in that order, since getting the access token to unregister with records a
-  /// check-in. Best-effort: offline, the backend ages the record out on its own.
-  Future<void> unregisterDevice() async {
+  /// Ends this service's registrations when its account is removed: refuses
+  /// new ones, waits for those under way, and unregisters the Voice push binding
+  /// (already gone in vacation mode). The device's record on the line must be
+  /// deleted after this, not before, since a registration or the access token
+  /// used here records a check-in — see AccountRemoval. Returns false if a
+  /// registration may still land. Losing the Voice unregister is harmless: the
+  /// backend only rings devices that have a record.
+  Future<bool> retire() async {
+    var settled = await _registrations.close();
     if (!isVacationMode) {
       try {
-        final accessToken = await _accessToken().timeout(const Duration(seconds: 10));
-        await TwilioVoicePlatform.instance.unregister(accessToken: accessToken);
+        final accessToken = await _accessToken().timeout(const Duration(seconds: 10), onTimeout: () {
+          // Its check-in may still land.
+          settled = false;
+          throw TimeoutException('No access token to unregister with');
+        });
+        // Bounded: the iOS plugin never answers while it has no push token.
+        await TwilioVoicePlatform.instance
+            .unregister(accessToken: accessToken)
+            .timeout(const Duration(seconds: 5));
       } catch (e) {
         debugPrint('Error unregistering Twilio Voice at logout: $e');
       }
     }
-    await AccountAuthService.instance.unregisterDevice(accountSid);
+    return settled;
   }
 
   /// Re-registers this device for incoming calls and SMS notifications right
@@ -1509,11 +1338,11 @@ class TwilioService {
       }
 
       // Re-attempt registration here too: the startup call in
-      // _ensurePhoneAccount() silently skips registering if the phone
+      // DeviceSetup.runStartup() silently skips registering if the phone
       // permissions weren't granted yet (or otherwise fails silently), which
       // would otherwise leave no account at all for the user to pick — the
       // "Calling accounts" screen opens below but is simply empty.
-      final missingPhoneAccountPermissions = await _ensurePhoneAccountPermissions();
+      final missingPhoneAccountPermissions = await DeviceSetup.instance.ensurePhonePermissions();
       if (missingPhoneAccountPermissions.isNotEmpty) {
         throw Exception(
           '${missingPhoneAccountPermissions.join(", ")} permission not granted. Please '
@@ -1533,10 +1362,11 @@ class TwilioService {
       // Refresh the access token + registration before dialing (tokens are short-lived).
       final accessToken = await _accessToken();
       final deviceToken = await FirebaseMessaging.instance.getToken();
-      await TwilioVoicePlatform.instance.setTokens(accessToken: accessToken, deviceToken: deviceToken);
 
       final toPhoneNumberWithDialCode = PhoneNumber.fromString(to).getPhoneWithDialCode(PhoneNumber.fromString(currentPhoneNumber ?? ''));
-      return await TwilioVoicePlatform.instance.call.place(
+      return await VoiceTokenLock.instance.place(
+        accessToken: accessToken,
+        deviceToken: deviceToken,
         from: currentPhoneNumber ?? '',
         to: toPhoneNumberWithDialCode,
       );
@@ -1706,6 +1536,13 @@ class TwilioService {
       // own "Failed to load messages: ..." wrapper around this.
       throw _TwilioApiException(describeTwilioError(e));
     }
+  }
+
+  /// One message in full. An incoming push carries a shortened text when the
+  /// message is too long for it.
+  Future<Message> getMessage(String sid) async {
+    final response = await _dio.get('/Messages/$sid.json');
+    return _messageFromTwilio(response.data as Map<String, dynamic>);
   }
 
   /// Permanently deletes a message from Twilio — its body and any MMS media —

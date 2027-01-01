@@ -189,5 +189,14 @@
   "messageDeliveryFailedReason": "Dit bericht kon niet worden afgeleverd.",
   "ok": "OK",
   "today": "Vandaag",
-  "yesterday": "Gisteren"
+  "yesterday": "Gisteren",
+  "accountsTitle": "Twilio-accounts",
+  "accountsSubtitle": "Elk account rinkelt en ontvangt berichten op dit apparaat. Tik op een account om de lijnen ervan te tonen.",
+  "addAccount": "Account toevoegen",
+  "addAccountTitle": "Twilio-account toevoegen",
+  "removeAccount": "Account verwijderen",
+  "removeAccountConfirmMessage": "{account} van dit apparaat verwijderen? Het rinkelt en ontvangt hier geen berichten meer, en de Account SID en Auth Token ervan worden van dit apparaat verwijderd.",
+  "tooManyAccountsError": "U kunt maximaal {max} Twilio-accounts toevoegen.",
+  "newMessageOnAccountTitle": "Nieuw bericht · {account}",
+  "logOutAllConfirmMessage": "Hiermee worden al uw Twilio-accounts (Account SID en Auth Token) van dit apparaat verwijderd. U kunt op elk moment opnieuw verbinden."
 }

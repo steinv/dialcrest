@@ -673,4 +673,39 @@ class AppLocalizationsNl extends AppLocalizations {
 
   @override
   String get yesterday => 'Gisteren';
+
+  @override
+  String get accountsTitle => 'Twilio-accounts';
+
+  @override
+  String get accountsSubtitle =>
+      'Elk account rinkelt en ontvangt berichten op dit apparaat. Tik op een account om de lijnen ervan te tonen.';
+
+  @override
+  String get addAccount => 'Account toevoegen';
+
+  @override
+  String get addAccountTitle => 'Twilio-account toevoegen';
+
+  @override
+  String get removeAccount => 'Account verwijderen';
+
+  @override
+  String removeAccountConfirmMessage(Object account) {
+    return '$account van dit apparaat verwijderen? Het rinkelt en ontvangt hier geen berichten meer, en de Account SID en Auth Token ervan worden van dit apparaat verwijderd.';
+  }
+
+  @override
+  String tooManyAccountsError(int max) {
+    return 'U kunt maximaal $max Twilio-accounts toevoegen.';
+  }
+
+  @override
+  String newMessageOnAccountTitle(Object account) {
+    return 'Nieuw bericht · $account';
+  }
+
+  @override
+  String get logOutAllConfirmMessage =>
+      'Hiermee worden al uw Twilio-accounts (Account SID en Auth Token) van dit apparaat verwijderd. U kunt op elk moment opnieuw verbinden.';
 }

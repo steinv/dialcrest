@@ -42,7 +42,8 @@ class CallHistoryScreenState extends State<CallHistoryScreen> {
     super.initState();
     _scrollController.addListener(_onScroll);
     // Show the last fetched page instantly (and offline), then refresh.
-    _calls.addAll(Provider.of<StorageService>(context, listen: false).calls);
+    _calls.addAll(Provider.of<StorageService>(context, listen: false)
+        .callsFor(widget.twilioService.accountSid));
     _loadFirstPage();
     Provider.of<ContactsService>(context, listen: false).ensureLoaded();
   }
@@ -82,7 +83,7 @@ class CallHistoryScreenState extends State<CallHistoryScreen> {
       });
       // Cache the first page for instant display next time.
       await Provider.of<StorageService>(context, listen: false)
-          .setCalls(page.calls);
+          .setCalls(widget.twilioService.accountSid, page.calls);
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -364,7 +365,8 @@ class CallHistoryScreenState extends State<CallHistoryScreen> {
       await widget.twilioService.deleteCall(call.id);
       if (!mounted) return;
       setState(() => _calls.removeWhere((c) => c.id == call.id));
-      await Provider.of<StorageService>(context, listen: false).setCalls(_calls);
+      await Provider.of<StorageService>(context, listen: false)
+          .setCalls(widget.twilioService.accountSid, _calls);
       if (!mounted) return;
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text(l10n.callDeleted)));

@@ -11,9 +11,11 @@ service firebase.storage {
     }
     match /whatsapp-media/{accountSid}/{allPaths=**} {
       allow read: if request.auth != null
-        && request.auth.token.accountSid == accountSid;
+        && (request.auth.token.get('accountSid', '') == accountSid
+          || accountSid in request.auth.token.get('accountSids', '').split('\\|'));
       allow write: if request.auth != null
-        && request.auth.token.accountSid == accountSid
+        && (request.auth.token.get('accountSid', '') == accountSid
+          || accountSid in request.auth.token.get('accountSids', '').split('\\|'))
         && request.resource.size < 16 * 1024 * 1024
         && request.resource.contentType.matches('image/.*|audio/.*');
     }

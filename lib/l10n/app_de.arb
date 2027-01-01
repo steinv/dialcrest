@@ -189,5 +189,14 @@
   "messageDeliveryFailedReason": "Diese Nachricht konnte nicht zugestellt werden.",
   "ok": "OK",
   "today": "Heute",
-  "yesterday": "Gestern"
+  "yesterday": "Gestern",
+  "accountsTitle": "Twilio-Konten",
+  "accountsSubtitle": "Jedes Konto klingelt und empfängt Nachrichten auf diesem Gerät. Tippen Sie auf ein Konto, um seine Leitungen anzuzeigen.",
+  "addAccount": "Konto hinzufügen",
+  "addAccountTitle": "Twilio-Konto hinzufügen",
+  "removeAccount": "Konto entfernen",
+  "removeAccountConfirmMessage": "{account} von diesem Gerät entfernen? Es klingelt hier nicht mehr und empfängt keine Nachrichten mehr, und seine Account SID und sein Auth Token werden von diesem Gerät gelöscht.",
+  "tooManyAccountsError": "Sie können höchstens {max} Twilio-Konten hinzufügen.",
+  "newMessageOnAccountTitle": "Neue Nachricht · {account}",
+  "logOutAllConfirmMessage": "Dadurch werden alle Ihre Twilio-Konten (Account SID und Auth Token) von diesem Gerät entfernt. Sie können sich jederzeit erneut verbinden."
 }

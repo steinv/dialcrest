@@ -189,5 +189,14 @@
   "messageDeliveryFailedReason": "No se pudo entregar este mensaje.",
   "ok": "Aceptar",
   "today": "Hoy",
-  "yesterday": "Ayer"
+  "yesterday": "Ayer",
+  "accountsTitle": "Cuentas de Twilio",
+  "accountsSubtitle": "Cada cuenta suena y recibe mensajes en este dispositivo. Toca una cuenta para ver sus líneas.",
+  "addAccount": "Añadir cuenta",
+  "addAccountTitle": "Añadir una cuenta de Twilio",
+  "removeAccount": "Eliminar cuenta",
+  "removeAccountConfirmMessage": "¿Eliminar {account} de este dispositivo? Dejará de sonar y de recibir mensajes aquí, y su Account SID y su Auth Token se borrarán de este dispositivo.",
+  "tooManyAccountsError": "Puedes añadir como máximo {max} cuentas de Twilio.",
+  "newMessageOnAccountTitle": "Nuevo mensaje · {account}",
+  "logOutAllConfirmMessage": "Esto elimina todas tus cuentas de Twilio (Account SID y Auth Token) de este dispositivo. Puedes volver a conectarte en cualquier momento."
 }

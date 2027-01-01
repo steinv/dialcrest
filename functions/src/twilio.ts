@@ -22,7 +22,7 @@ import {
     entitledDevices,
     incomingCallIdentities,
     incomingCallTwiml,
-    incomingMessagePushData,
+    incomingMessagePush,
     incomingMessageTargets,
     outgoingCallTwiml,
     subscriptionsToCheck,
@@ -121,8 +121,10 @@ export async function verifyTwilioCredentials(accountSid: string, authToken: str
     }
     // Only the LATEST stored token proves ownership without a round-trip; the
     // previous one is kept for webhook signatures only and may since be revoked.
+    // A non-string stored value (a corrupted node) counts as nothing stored: the
+    // Twilio check below then runs and storeVerifiedAuthToken overwrites it.
     const stored = (await readStoredAuthTokens(accountSid)).authToken;
-    if (stored && tokensEqual(stored, authToken)) return;
+    if (typeof stored === 'string' && stored !== '' && tokensEqual(stored, authToken)) return;
     try {
         await twilio(accountSid, authToken).api.v2010.accounts(accountSid).fetch();
     } catch (error) {
@@ -144,7 +146,8 @@ export async function verifyTwilioCredentials(accountSid: string, authToken: str
 async function storeVerifiedAuthToken(accountSid: string, authToken: string): Promise<void> {
     const result = await admin.database().ref(dbPaths.secret(accountSid)).transaction((current: StoredAuthTokens | null) => {
         if (current?.authToken === authToken) return current;
-        return { ...(current ?? {}), authToken, previousAuthToken: current?.authToken ?? current?.previousAuthToken ?? null };
+        const asToken = (value: unknown) => (typeof value === 'string' && value !== '' ? value : null);
+        return { ...(current ?? {}), authToken, previousAuthToken: asToken(current?.authToken) ?? asToken(current?.previousAuthToken) };
     });
     const secret = { ...(result?.snapshot?.val() ?? { authToken }) } as StoredAuthTokens;
     authTokenCache.set(accountSid, { secret, expires: Date.now() + AUTH_TOKEN_CACHE_TTL_MS });
@@ -352,20 +355,95 @@ export function getIncomingAppSid(accountSid: string, authToken: string): Observ
 }
 
 /**
+ * How many Twilio accounts one device identity can be linked to at once. Custom
+ * claims are capped at 1000 bytes; each SID costs 35 in the `accountSids` claim.
+ */
+export const MAX_LINKED_ACCOUNTS = 10;
+
+/** Thrown when an AccountSid isn't well-formed; it would otherwise end up in a claim and an RTDB path. */
+export class InvalidAccountSidError extends Error {
+    constructor() {
+        super('invalid-account-sid');
+    }
+}
+
+/*
+ * The account claims a device identity carries: `accountSids` lists every
+ * linked account as `|AC…|AC…|`, most recently linked last, and the rules
+ * match a `|<sid>|` substring. `accountSid` (the most recent one) is kept for
+ * app versions that only know a single account.
+ */
+
+function linkedSids(claims: Record<string, unknown> | undefined): string[] {
+    const list = typeof claims?.accountSids === 'string' ? claims.accountSids.split('|') : [];
+    const sids = list.filter((sid) => ACCOUNT_SID.test(sid));
+    // An identity linked before multi-account support only has `accountSid`.
+    const single = claims?.accountSid;
+    if (sids.length === 0 && typeof single === 'string' && ACCOUNT_SID.test(single)) sids.push(single);
+    return sids;
+}
+
+function claimsFor(others: Record<string, unknown> | undefined, sids: string[]): Record<string, unknown> {
+    const rest = { ...(others ?? {}) };
+    delete rest.accountSid;
+    delete rest.accountSids;
+    if (sids.length === 0) return rest;
+    return { ...rest, accountSid: sids[sids.length - 1], accountSids: `|${sids.join('|')}|` };
+}
+
+/**
+ * Adds [accountSid] to the identity's linked accounts, as the most recent one.
+ * Past [MAX_LINKED_ACCOUNTS] the least recently linked account is dropped: an
+ * app still using it re-links on its next RTDB access (ensureLinked), which
+ * beats a link that fails for good because of stale entries.
+ */
+export function withLinkedAccount(claims: Record<string, unknown> | undefined, accountSid: string): Record<string, unknown> {
+    const sids = linkedSids(claims).filter((sid) => sid !== accountSid);
+    sids.push(accountSid);
+    return claimsFor(claims, sids.slice(-MAX_LINKED_ACCOUNTS));
+}
+
+/** Removes [accountSid] from the identity's linked accounts. */
+export function withoutLinkedAccount(claims: Record<string, unknown> | undefined, accountSid: string): Record<string, unknown> {
+    return claimsFor(claims, linkedSids(claims).filter((sid) => sid !== accountSid));
+}
+
+/**
  * Verifies that (accountSid, authToken) are valid credentials for that account,
- * then stamps the caller's Firebase uid with an `accountSid` custom claim so
- * RTDB rules can authorize per-account reads/writes (see database.rules.json).
+ * then adds the account to the caller's Firebase uid's account claims so RTDB
+ * and Storage rules authorize its per-account reads/writes (see
+ * database.rules.json). Accounts linked earlier stay linked: one device can be
+ * on several Twilio accounts at once.
  *
  * Ownership is proven the same way the client's validateCredentials does it —
  * fetching the account resource succeeds only with a token that authenticates as
  * THIS account — so a caller can never claim an account it doesn't hold the
- * token for. The claim is overwritten on every call, so a user switching Twilio
- * accounts on the same device just re-links the same anonymous uid.
+ * token for.
+ *
+ * Claims are read, merged and written back, with no transaction: a client must
+ * link its accounts one after another, not in parallel, or one can be lost
+ * (it then re-links on its next RTDB access).
  */
 export function linkTwilioAccount(uid: string, accountSid: string, authToken: string): Observable<void> {
+    if (typeof accountSid !== 'string' || !ACCOUNT_SID.test(accountSid)) {
+        throw new InvalidAccountSidError();
+    }
     const client: Twilio = twilio(accountSid, authToken);
     return from(client.api.v2010.accounts(accountSid).fetch()).pipe(
-        switchMap(() => from(admin.auth().setCustomUserClaims(uid, { accountSid }))),
+        switchMap(() => from(admin.auth().getUser(uid))),
+        switchMap((user) => from(admin.auth().setCustomUserClaims(uid, withLinkedAccount(user.customClaims, accountSid)))),
+        map(() => undefined),
+    );
+}
+
+/**
+ * Takes [accountSid] off the caller's account claims, when the user removes
+ * that account from the app. Needs no Auth Token: the caller only ever narrows
+ * its OWN access.
+ */
+export function unlinkTwilioAccount(uid: string, accountSid: string): Observable<void> {
+    return from(admin.auth().getUser(uid)).pipe(
+        switchMap((user) => from(admin.auth().setCustomUserClaims(uid, withoutLinkedAccount(user.customClaims, accountSid)))),
         map(() => undefined),
     );
 }
@@ -790,6 +868,20 @@ function deadDeviceRecords(
 }
 
 /**
+ * What a new record for this install takes over from its record under an older
+ * anonymous uid (same FCM token), which deadDeviceRecords is about to delete:
+ * vacation mode (`muted`). Otherwise a recreated identity — whose first
+ * check-in is a token mint, which doesn't send `muted` — would quietly turn
+ * vacation mode off until the app next reports it.
+ */
+function carriedOver(devices: Record<string, DeviceRecord> | null, uid: string, fields: Partial<DeviceRecord>): Partial<DeviceRecord> {
+    if (!fields.fcmToken || fields.muted !== undefined || typeof devices?.[uid]?.muted === 'boolean') return {};
+    const previous = Object.entries(devices ?? {})
+        .find(([other, record]) => other !== uid && record?.fcmToken === fields.fcmToken && typeof record.muted === 'boolean');
+    return previous ? { muted: previous[1].muted } : {};
+}
+
+/**
  * Writes `fields` and lastSeen onto this device's record and deletes the line's
  * dead records (deadDeviceRecords), so /twilio/{sid}/devices — read whole by
  * every inbound webhook — stays bounded as anonymous uids come and go.
@@ -799,9 +891,10 @@ function checkInDevice(accountSid: string, uid: string, fields: Partial<DeviceRe
     return from(db.ref(dbPaths.devices(accountSid)).once('value')).pipe(
         switchMap((snapshot) => {
             const now = Date.now();
-            const dead = deadDeviceRecords(snapshot.val() as Record<string, DeviceRecord> | null, uid, fields.fcmToken, now);
+            const devices = snapshot.val() as Record<string, DeviceRecord> | null;
+            const dead = deadDeviceRecords(devices, uid, fields.fcmToken, now);
             return from(Promise.all([
-                db.ref(dbPaths.device(accountSid, uid)).update({ ...fields, lastSeen: now }),
+                db.ref(dbPaths.device(accountSid, uid)).update({ ...carriedOver(devices, uid, fields), ...fields, lastSeen: now }),
                 ...dead.map((other) => db.ref(dbPaths.device(accountSid, other)).remove()),
             ]));
         }),
@@ -888,8 +981,9 @@ export async function callbackCallStatusChanges(request: Request, response: expr
  * Conversations/Notify push-credential system, which is Voice-specific (see
  * the TODO on createOrUpdatePushCredentials). accountSid rides along in the
  * payload so a device in vacation mode can recognize its own tenant and skip
- * displaying the notification (still delivered — vacation mode never touches
- * this registration/fan-out, only client-side display). No reply is sent
+ * displaying the notification; current apps also report vacation mode as the
+ * device record's `muted`, which leaves the device out of the fan-out (needed on
+ * iOS, where the push is an alert the OS shows by itself). No reply is sent
  * back to the sender, so the response is an empty MessagingResponse.
  */
 export async function callbackIncomingMessage(request: Request, response: express.Response) {
@@ -908,11 +1002,11 @@ export async function callbackIncomingMessage(request: Request, response: expres
     const targets = incomingMessageTargets(accountSid, entitled, legacyTokens, licenseOverride, now);
 
     if (targets.length > 0) {
-        const results = await Promise.allSettled(targets.map(({ fcmToken }) => admin.messaging().send({
+        const fields = { accountSid, from, to, body, messageSid };
+        const results = await Promise.allSettled(targets.map(({ fcmToken, alert }) => admin.messaging().send({
             token: fcmToken,
-            data: incomingMessagePushData({ accountSid, from, to, body, messageSid }),
+            ...incomingMessagePush(fields, alert),
             android: { priority: 'high' },
-            apns: { headers: { 'apns-priority': '10' }, payload: { aps: { 'content-available': 1 } } },
         })));
 
         // Drop targets FCM reports as unregistered (uninstalled app / stale token) —
@@ -938,9 +1032,10 @@ export async function callbackIncomingMessage(request: Request, response: expres
  * notifications to it — but only while this device's user is entitled (see
  * entitledDevices). Every entitled device sharing the account gets notified.
  */
-export function registerMessagingDevice(accountSid: string, uid: string, fcmToken: string): Observable<void> {
+export function registerMessagingDevice(accountSid: string, uid: string, fcmToken: string, muted?: boolean): Observable<void> {
     return forkJoin([
-        checkInDevice(accountSid, uid, { fcmToken }),
+        // `muted` only when the app sent it: older apps don't, and must not unmute a device.
+        checkInDevice(accountSid, uid, muted === undefined ? { fcmToken } : { fcmToken, muted }),
         // Migrated off the legacy registry, which would otherwise push to this token unconditionally while the license override is live.
         from(admin.database().ref(dbPaths.messagingToken(accountSid, fcmToken)).remove()),
     ]).pipe(map(() => undefined));
