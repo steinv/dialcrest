@@ -47,19 +47,77 @@ class StorageService extends ChangeNotifier {
   Future<void> init() async {
     _prefs = await SharedPreferences.getInstance();
     await _loadAccounts();
+    if (!_loadFailed) await _onAccountsLoaded();
+  }
+
+  /// Whether the stored accounts could not be read (e.g. the keychain of a
+  /// phone that is still locked). [_accounts] is then empty although accounts
+  /// may well be stored, so saving it as is would erase them.
+  bool _loadFailed = false;
+  bool get accountsUnreadable => _loadFailed;
+
+  Future<void> _onAccountsLoaded() async {
     await _migrateLegacyHistory();
     for (final account in _accounts) {
       _calls[account.sid] = _loadCalls(account.sid);
       _messages[account.sid] = _loadMessages(account.sid);
     }
+    await _publishAccounts();
   }
+
+  /// Reads the accounts again if that failed earlier. Returns whether that
+  /// brought any back.
+  Future<bool> recoverAccounts() async {
+    if (!_loadFailed) return false;
+    await _loadAccounts();
+    if (_loadFailed) return false;
+    await _onAccountsLoaded();
+    notifyListeners();
+    return hasCredentials();
+  }
+
+  static const _publishedAccountsKey = 'signed_in_accounts';
+
+  /// Records which accounts are signed in where the push handlers, which run
+  /// without the app, can read it: IncomingMessageFcmHandler.kt and the
+  /// background handler in main.dart. Holds no credentials.
+  Future<void> _publishAccounts() =>
+      _prefs.setString(_publishedAccountsKey, '|${_accounts.map((a) => a.sid).join('|')}|');
+
+  /// Whether a push for [accountSid] may be shown: not once the account was
+  /// removed here, even if the backend doesn't know that yet.
+  static bool showsPushesFor(SharedPreferences prefs, String accountSid) {
+    final published = prefs.getString(_publishedAccountsKey);
+    return published == null || published.contains('|$accountSid|');
+  }
+
+  /// Removed accounts this device could not be taken off the line of yet —
+  /// see AccountRemoval.
+  List<String> get pendingUnregistrations => _prefs.getStringList('pending_unregistrations') ?? const [];
+
+  Future<void> addPendingUnregistration(String accountSid) =>
+      _prefs.setStringList('pending_unregistrations', [...{...pendingUnregistrations, accountSid}]);
+
+  Future<void> removePendingUnregistration(String accountSid) => _prefs.setStringList(
+      'pending_unregistrations', pendingUnregistrations.where((sid) => sid != accountSid).toList());
 
   bool hasCredentials() => _accounts.isNotEmpty;
 
   // Accounts
   Future<void> _loadAccounts() async {
+    final String? stored, sid, token;
     try {
-      final stored = await _secureStorage.read(key: _accountsKey);
+      stored = await _secureStorage.read(key: _accountsKey);
+      // The single account of before the update, if it wasn't moved over yet.
+      sid = stored == null ? await _secureStorage.read(key: _legacySidKey) : null;
+      token = stored == null ? await _secureStorage.read(key: _legacyTokenKey) : null;
+      _loadFailed = false;
+    } catch (e) {
+      debugPrint('Error reading credentials: $e');
+      _loadFailed = true;
+      return;
+    }
+    try {
       if (stored != null) {
         _accounts = (jsonDecode(stored) as List)
             .map((json) => TwilioAccount.fromJson(json as Map<String, dynamic>))
@@ -67,8 +125,6 @@ class StorageService extends ChangeNotifier {
         return;
       }
       // First launch after the update: move the single legacy account over.
-      final sid = await _secureStorage.read(key: _legacySidKey);
-      final token = await _secureStorage.read(key: _legacyTokenKey);
       if (sid != null && token != null) {
         _accounts = [TwilioAccount(sid: sid, authToken: token)];
         await _saveAccounts();
@@ -89,6 +145,13 @@ class StorageService extends ChangeNotifier {
   /// (keeping its place). Throws [TooManyAccountsException] past
   /// [TwilioAccount.maxAccounts].
   Future<void> addAccount(String accountSid, String authToken) async {
+    // Bring back accounts that couldn't be read at launch before saving over
+    // them. If they stay unreadable now that the phone is in use they are
+    // lost anyway, and refusing would lock the user out for good.
+    for (var attempt = 0; _loadFailed && attempt < 3; attempt++) {
+      if (attempt > 0) await Future<void>.delayed(const Duration(milliseconds: 200));
+      await recoverAccounts();
+    }
     final updated = List<TwilioAccount>.from(_accounts);
     final index = updated.indexWhere((a) => a.sid == accountSid);
     if (index >= 0) {
@@ -107,6 +170,9 @@ class StorageService extends ChangeNotifier {
       debugPrint('Error saving credentials: $e');
       throw Exception('Failed to save credentials');
     }
+    _loadFailed = false;
+    await removePendingUnregistration(accountSid);
+    await _publishAccounts();
     _calls.putIfAbsent(accountSid, () => _loadCalls(accountSid));
     _messages.putIfAbsent(accountSid, () => _loadMessages(accountSid));
     notifyListeners();
@@ -143,6 +209,7 @@ class StorageService extends ChangeNotifier {
   /// (onboarding done, selected number, …) stay, for when it is added again.
   Future<void> removeAccount(String accountSid) async {
     _accounts = _accounts.where((a) => a.sid != accountSid).toList();
+    await _publishAccounts();
     try {
       await _saveAccounts();
     } catch (e) {
@@ -319,6 +386,16 @@ class StorageService extends ChangeNotifier {
     // Real messages are keyed by their Twilio SID; synthetic ids never collide.
     messages.removeWhere((m) => m.id == message.id);
     messages.insert(0, message); // Add to beginning of list
+    await _saveMessages(accountSid);
+    notifyListeners();
+  }
+
+  /// Swaps in a fuller copy of a message already cached, keeping its place.
+  Future<void> replaceMessage(String accountSid, Message message) async {
+    final messages = _messages[accountSid];
+    final index = messages?.indexWhere((m) => m.id == message.id) ?? -1;
+    if (index < 0) return;
+    messages![index] = message;
     await _saveMessages(accountSid);
     notifyListeners();
   }

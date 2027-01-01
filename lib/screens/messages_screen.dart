@@ -190,6 +190,12 @@ class MessagesScreenState extends State<MessagesScreen> {
         _key(openContact) == _key(message.phoneNumber);
   }
 
+  /// Swaps in the full copy of a message whose push only carried the start.
+  void replaceMessage(Message message) {
+    final index = _messages.indexWhere((m) => m.id == message.id);
+    if (index >= 0) setState(() => _messages[index] = message);
+  }
+
   Future<void> _loadFirstPage() async {
     setState(() {
       _loadingFirst = true;

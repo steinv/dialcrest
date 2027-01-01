@@ -55,7 +55,7 @@ object IncomingMessageFcmHandler {
 
         val appContext = context.applicationContext
 
-        if (accountSid != null && isVacationMode(appContext, accountSid)) return
+        if (accountSid != null && (isVacationMode(appContext, accountSid) || !isSignedIn(appContext, accountSid))) return
 
         // onMessageReceived runs on a background thread; the channel (and the
         // foreground state it stands for) lives on the main thread.
@@ -67,6 +67,8 @@ object IncomingMessageFcmHandler {
             }
             val arguments = mapOf(
                 "from" to from, "body" to body, "messageSid" to messageSid, "to" to to, "accountSid" to accountSid,
+                // The push only had room for the start of the text.
+                "truncated" to data["truncated"],
             )
             channel.invokeMethod("onForegroundMessage", arguments, object : MethodChannel.Result {
                 override fun success(result: Any?) {
@@ -132,6 +134,16 @@ object IncomingMessageFcmHandler {
     private fun isVacationMode(context: Context, accountSid: String): Boolean {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         return prefs.getBoolean("flutter.vacation_mode_$accountSid", false)
+    }
+
+    /**
+     * Mirrors StorageService.showsPushesFor (Dart): false once the account was
+     * removed from this device, even if the backend doesn't know that yet.
+     */
+    private fun isSignedIn(context: Context, accountSid: String): Boolean {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val accounts = prefs.getString("flutter.signed_in_accounts", null) ?: return true
+        return accounts.contains("|$accountSid|")
     }
 
     private fun ensureChannel(context: Context) {

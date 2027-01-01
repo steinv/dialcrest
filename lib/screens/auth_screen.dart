@@ -1,7 +1,10 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../../models/twilio_account.dart';
+import '../../services/account_removal.dart';
 import '../../services/storage_service.dart';
 import '../../services/twilio_service.dart';
 import '../l10n/generated/app_localizations.dart';
@@ -19,7 +22,7 @@ class AuthScreen extends StatefulWidget {
   _AuthScreenState createState() => _AuthScreenState();
 }
 
-class _AuthScreenState extends State<AuthScreen> {
+class _AuthScreenState extends State<AuthScreen> with WidgetsBindingObserver {
   final _formKey = GlobalKey<FormState>();
   final _accountSidController = TextEditingController();
   final _authTokenController = TextEditingController();
@@ -29,7 +32,34 @@ class _AuthScreenState extends State<AuthScreen> {
   String? _errorMessage;
 
   @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  /// Back in the app without being signed in: finish taking this device off
+  /// the lines it left, and pick up accounts that could not be read at launch
+  /// (the phone was still locked).
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed || widget.onAddAccount != null) return;
+    unawaited(_recoverAccounts());
+  }
+
+  Future<void> _recoverAccounts() async {
+    final removal = Provider.of<AccountRemoval>(context, listen: false);
+    final recovered = await Provider.of<StorageService>(context, listen: false).recoverAccounts();
+    unawaited(removal.retryPending());
+    // While signing in, _authenticate does the navigating.
+    if (!recovered || !mounted || _isLoading) return;
+    unawaited(Navigator.of(context).pushReplacement(
+      MaterialPageRoute(builder: (_) => HomeScreen()),
+    ));
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _accountSidController.dispose();
     _authTokenController.dispose();
     _phoneNumberController.dispose();
@@ -48,6 +78,7 @@ class _AuthScreenState extends State<AuthScreen> {
       final accountSid = _accountSidController.text.trim();
       final authToken = _authTokenController.text.trim();
       final storageService = Provider.of<StorageService>(context, listen: false);
+      final removal = Provider.of<AccountRemoval>(context, listen: false);
 
       // Verify the credentials with Twilio before saving them, so the user
       // learns they're wrong here instead of when they first try to dial.
@@ -71,6 +102,7 @@ class _AuthScreenState extends State<AuthScreen> {
         return;
       }
 
+      await removal.settled;
       await storageService.addAccount(accountSid, authToken);
 
       if (!mounted) return;

@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:twilio_voice/twilio_voice.dart';
 import '../l10n/generated/app_localizations.dart';
+import '../services/account_removal.dart';
 import '../services/accounts_service.dart';
 import '../services/storage_service.dart';
 import '../services/twilio_service.dart';
@@ -12,6 +13,8 @@ import '../services/subscription_service.dart';
 import '../services/contacts_service.dart';
 import '../widgets/dialer.dart';
 import '../widgets/notification_overlay.dart';
+import '../widgets/sign_out_gate.dart';
+import 'auth_screen.dart';
 import 'call_history_screen.dart';
 import 'messages_screen.dart';
 import 'onboarding_screen.dart';
@@ -158,6 +161,7 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       // user who's never touched a contacts-dependent feature.
       final contactsService = Provider.of<ContactsService>(context, listen: false);
       if (contactsService.loaded) contactsService.load();
+      unawaited(Provider.of<AccountRemoval>(context, listen: false).retryPending());
     }
   }
 
@@ -178,7 +182,10 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   void _initializeTwilioService() {
     final storageService = Provider.of<StorageService>(context, listen: false);
-    _accounts = AccountsService(storageService: storageService);
+    _accounts = AccountsService(
+      storageService: storageService,
+      removal: Provider.of<AccountRemoval>(context, listen: false),
+    );
     if (!storageService.hasCredentials()) return;
 
     _accounts.onIncomingMessage = _showIncomingMessageNotification;
@@ -194,9 +201,10 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       _handleIncomingMessage(_incomingMessage(from, body, '', ''));
     };
 
-    // A missed-call notification was tapped — land on the call history,
-    // reloaded in case that tab was already showing.
-    _accounts.onOpenCallHistory = () {
+    // A missed-call notification was tapped — land on the called account's
+    // call history, reloaded in case that tab was already showing.
+    _accounts.onOpenCallHistory = (account) async {
+      if (account != null) await _accounts.setActive(account.accountSid);
       if (!mounted) return;
       _callHistoryKey.currentState?.refresh();
       setState(() {
@@ -218,9 +226,10 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   /// Settings, a notification for it tapped, one added, or the shown one
   /// removed), accounts added or removed, or their names fetched.
   void _onAccountsChanged() {
-    if (!mounted) return;
+    // Accounts disappear one by one during a sign-out; wait for the result.
+    if (!mounted || _accounts.signingOut) return;
     final active = _accounts.active;
-    // Null while a logout signs every account out; the screen goes away next.
+    // None left: SignOutGate goes back to the sign-in screen.
     if (active == null) return;
     if (active != _twilioService) {
       _showAccount(active);
@@ -366,10 +375,36 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     );
   }
 
+  /// Fetches a message its push had to shorten and puts the full text wherever
+  /// the shortened one is shown. Null if it can't be fetched; the next refresh
+  /// of the list brings it then.
+  Future<Message?> _loadFullMessage(TwilioService account, String messageSid) async {
+    try {
+      final message = await account.getMessage(messageSid);
+      if (!mounted) return message;
+      await Provider.of<StorageService>(context, listen: false)
+          .replaceMessage(account.accountSid, message);
+      if (mounted && account == _twilioService) {
+        _messagesKey.currentState?.replaceMessage(message);
+      }
+      return message;
+    } catch (e) {
+      debugPrint('Could not load the full text of $messageSid: $e');
+      return null;
+    }
+  }
+
   /// An incoming text on [account] while the app is in the foreground.
   void _showIncomingMessageNotification(
-      TwilioService account, String from, String body, String messageSid, String to) {
-    final message = _incomingMessage(from, body, messageSid, to);
+      TwilioService account, String from, String body, String messageSid, String to,
+      {required bool truncated}) {
+    var message = _incomingMessage(from, body, messageSid, to);
+    if (truncated && messageSid.isNotEmpty) {
+      unawaited(_loadFullMessage(account, messageSid).then((full) {
+        // A later tap on the banner stores the message again.
+        if (full != null) message = full;
+      }));
+    }
     // Persist to the offline cache unconditionally so an incoming message is
     // never lost, whichever tab is active — MessagesScreen is only mounted on
     // the Messages tab, so its live-insert path below can't be relied on to
@@ -771,6 +806,17 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
+    return SignOutGate(
+      accounts: _accounts,
+      onSignedOut: () => Navigator.of(context).pushAndRemoveUntil(
+        MaterialPageRoute(builder: (_) => const AuthScreen()),
+        (route) => false,
+      ),
+      child: _buildScaffold(context),
+    );
+  }
+
+  Widget _buildScaffold(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
         leading: (_selectedIndex == 2 && _selectedContact != null)

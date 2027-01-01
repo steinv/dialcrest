@@ -226,17 +226,21 @@ class AccountAuthService {
 
   /// Takes this device off [accountSid]'s line (twilioUnregisterDevice deletes
   /// its device record), so the line stops ringing it and pushing it messages —
-  /// call before dropping the identity at logout, or when the line's stored
-  /// credentials are discarded. Best-effort and bounded: offline, the backend
-  /// ages the record out on its own.
-  Future<void> unregisterDevice(String accountSid) async {
+  /// call before dropping the identity, whose record it is (see
+  /// AccountRemoval, which retries a failure). Bounded; returns whether this
+  /// device is off the line.
+  Future<bool> unregisterDevice(String accountSid) async {
+    // Without an identity there is no record left that is ours to delete.
+    if (_auth.currentUser == null) return true;
     try {
       await _functions
           .httpsCallable('twilioUnregisterDevice')
           .call({'accountSid': accountSid})
           .timeout(const Duration(seconds: 10));
+      return true;
     } catch (e) {
       debugPrint('Error unregistering device from $accountSid: $e');
+      return false;
     }
   }
 

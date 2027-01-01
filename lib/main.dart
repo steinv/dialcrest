@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:firebase_app_check/firebase_app_check.dart';
@@ -15,6 +16,7 @@ import 'l10n/generated/app_localizations.dart';
 import 'screens/home_screen.dart';
 import 'screens/auth_screen.dart';
 import 'services/account_auth_service.dart';
+import 'services/account_removal.dart';
 import 'services/storage_service.dart';
 import 'services/twilio_service.dart';
 import 'models/channel.dart';
@@ -48,6 +50,7 @@ Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
   if (accountSid != null) {
     final prefs = await SharedPreferences.getInstance();
     if (prefs.getBool('vacation_mode_$accountSid') ?? false) return;
+    if (!StorageService.showsPushesFor(prefs, accountSid)) return;
   }
 
   final from = message.data['sender'] ?? '';
@@ -122,22 +125,18 @@ void main() async {
       return (account, true);
     }
   }));
-  for (final (account, isValid) in verdicts) {
-    if (isValid) continue;
-    // Take this device off the line before its credentials go.
-    await AccountAuthService.instance.unregisterDevice(account.sid);
-    await storageService.removeAccount(account.sid);
-    if (storageService.hasCredentials()) {
-      await AccountAuthService.instance.unlink(account.sid);
-    } else {
-      await AccountAuthService.instance.signOut();
-    }
-  }
+  final removal = AccountRemoval(storage: storageService);
+  await removal.signOutRejected([
+    for (final (account, isValid) in verdicts)
+      if (!isValid) account.sid,
+  ]);
+  unawaited(removal.retryPending());
 
   runApp(
     MultiProvider(
       providers: [
         ChangeNotifierProvider(create: (_) => storageService),
+        Provider.value(value: removal),
         ChangeNotifierProvider(create: (_) => ContactsService()),
       ],
       child: TwilioSoftphoneApp(),

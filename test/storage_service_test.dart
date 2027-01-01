@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:dialcrest/models/call.dart';
+import 'package:dialcrest/models/message.dart';
 import 'package:dialcrest/models/twilio_account.dart';
 import 'package:dialcrest/services/account_auth_service.dart';
 import 'package:dialcrest/services/storage_service.dart';
@@ -8,7 +9,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-String sid(int n) => 'AC${n.toRadixString(16).padLeft(32, '0')}';
+import 'support/fakes.dart';
 
 PhoneCall call(String id) => PhoneCall(
       id: id,
@@ -59,6 +60,78 @@ void main() {
       expect(service.hasCredentials(), isFalse);
       expect(service.primaryAccount, isNull);
     });
+  });
+
+  group('when the credentials cannot be read', () {
+    late FlakySecureStorage secure;
+
+    Future<StorageService> locked(int failingReads) async {
+      SharedPreferences.setMockInitialValues({'calls': [jsonEncode(call('old').toJson())]});
+      secure = FlakySecureStorage({
+        'twilio_accounts': jsonEncode([
+          for (final n in [1, 2, 3]) {'sid': sid(n), 'authToken': 'tok$n'},
+        ]),
+      })
+        ..failingReads = failingReads;
+      final service = StorageService(secureStorage: secure);
+      await service.init();
+      return service;
+    }
+
+    test('signing in again keeps the accounts that could not be read', () async {
+      final service = await locked(1);
+      expect(service.hasCredentials(), isFalse);
+      await service.addAccount(sid(1), 'tok1b');
+      expect(service.accounts.map((a) => a.sid), [sid(1), sid(2), sid(3)]);
+      expect(service.account(sid(1))!.authToken, 'tok1b');
+      expect(secure.values['twilio_accounts'], contains(sid(3)));
+    });
+
+    test('brings the accounts and their history back once readable', () async {
+      final service = await locked(1);
+      expect(await service.recoverAccounts(), isTrue);
+      expect(service.accounts, hasLength(3));
+      expect(service.callsFor(sid(1)).map((c) => c.id), ['old']);
+    });
+
+    test('has nothing to recover after a normal start', () async {
+      final service = await storage();
+      expect(await service.recoverAccounts(), isFalse);
+    });
+
+    test('still lets the user sign in when they stay unreadable', () async {
+      final service = await locked(100);
+      await service.addAccount(sid(1), 'tok1');
+      expect(service.accounts.map((a) => a.sid), [sid(1)]);
+    });
+  });
+
+  group('signed-in accounts for the push handlers', () {
+    test('follows accounts being added and removed', () async {
+      final service = await storage();
+      final prefs = await SharedPreferences.getInstance();
+      await service.addAccount(sid(1), 'tok1');
+      expect(StorageService.showsPushesFor(prefs, sid(1)), isTrue);
+      await service.removeAccount(sid(1));
+      expect(StorageService.showsPushesFor(prefs, sid(1)), isFalse);
+    });
+
+    test('shows everything until the app has recorded its accounts', () async {
+      SharedPreferences.setMockInitialValues({});
+      expect(StorageService.showsPushesFor(await SharedPreferences.getInstance(), sid(1)), isTrue);
+    });
+  });
+
+  test('replacing a message keeps its place and adds nothing new', () async {
+    final service = await storage();
+    await service.addAccount(sid(1), 'tok1');
+    Message message(String id, String text) => Message(
+        id: id, phoneNumber: '+32', content: text, timestamp: DateTime(2026), isIncoming: true);
+    await service.addMessage(sid(1), message('SM1', 'cut…'));
+    await service.addMessage(sid(1), message('SM2', 'later'));
+    await service.replaceMessage(sid(1), message('SM1', 'cut no more'));
+    await service.replaceMessage(sid(1), message('SM3', 'unknown'));
+    expect(service.messagesFor(sid(1)).map((m) => m.content), ['later', 'cut no more']);
   });
 
   group('several accounts', () {

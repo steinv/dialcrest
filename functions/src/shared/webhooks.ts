@@ -342,20 +342,23 @@ function longestFitting(max: number, fits: (n: number) => boolean): number {
  * The data and APNs parts of an inbound-message push, sized to fit
  * PUSH_PAYLOAD_BUDGET in bytes (not characters: Greek or Cyrillic text takes two
  * bytes a character, emoji four). The text in the data payload is shortened
- * first, then the alert's. The app shows the full text from Twilio anyway.
+ * first, then the alert's; `truncated` then tells the app to fetch the full text.
  */
 export function incomingMessagePush(
     fields: { accountSid: string; from: string; to: string; body: string; messageSid: string },
     alert: boolean,
 ) {
+    const length = Array.from(fields.body).length;
     const build = (dataChars: number, alertChars: number) => {
-        const data = incomingMessagePushData({ ...fields, body: cut(fields.body, dataChars) });
+        const data = {
+            ...incomingMessagePushData({ ...fields, body: cut(fields.body, dataChars) }),
+            ...(dataChars < length ? { truncated: 'true' } : {}),
+        };
         const apns = alert ? incomingMessageApns({ from: fields.from, body: cut(fields.body, alertChars) }) : incomingMessageSilentApns();
         return { data, apns };
     };
     const fits = ({ data, apns }: ReturnType<typeof build>) =>
         utf8.encode(JSON.stringify({ ...data, ...apns.payload })).length <= PUSH_PAYLOAD_BUDGET;
-    const length = Array.from(fields.body).length;
     const alertChars = Math.min(length, ALERT_BODY_MAX_CHARS);
     if (fits(build(length, alertChars))) return build(length, alertChars);
     const dataChars = longestFitting(length, (n) => fits(build(n, alertChars)));

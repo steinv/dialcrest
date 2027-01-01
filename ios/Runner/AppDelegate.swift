@@ -12,8 +12,9 @@ import UserNotifications
 
   /// A missed-call notification tap Dart hasn't acted on yet — still set when the
   /// tap arrives before the engine/Dart handler is up (cold start), consumed once
-  /// by `getInitialOpenCallHistory`.
-  private var pendingOpenCallHistory = false
+  /// by `getInitialOpenCallHistory`. Holds the called Voice identity as `to`,
+  /// which tells Dart whose call history to open.
+  private var pendingMissedCall: [String: String]?
 
   override func application(
     _ application: UIApplication,
@@ -41,8 +42,8 @@ import UserNotifications
     channel.setMethodCallHandler { [weak self] call, result in
       switch call.method {
       case "getInitialOpenCallHistory":
-        result(self?.pendingOpenCallHistory ?? false)
-        self?.pendingOpenCallHistory = false
+        result(self?.pendingMissedCall)
+        self?.pendingMissedCall = nil
       case "getInitialIncomingMessage":
         // Android-only: iOS message taps arrive via flutter_local_notifications.
         result(nil)
@@ -60,12 +61,14 @@ import UserNotifications
   ) {
     // twilio_voice's own handler would call the missed caller straight back;
     // open the call history instead, so it's not forwarded to the plugins.
-    if response.notification.request.content.userInfo["type"] as? String == "twilio-missed-call" {
-      pendingOpenCallHistory = true
+    let userInfo = response.notification.request.content.userInfo
+    if userInfo["type"] as? String == "twilio-missed-call" {
+      let missedCall = (userInfo["To"] as? String).map { ["to": $0] } ?? [:]
+      pendingMissedCall = missedCall
       // Cleared once Dart confirms it navigated; otherwise (handler not set up
       // yet) it waits for getInitialOpenCallHistory.
-      notificationChannel?.invokeMethod("onOpenCallHistory", arguments: nil) { [weak self] result in
-        if result as? Bool == true { self?.pendingOpenCallHistory = false }
+      notificationChannel?.invokeMethod("onOpenCallHistory", arguments: missedCall) { [weak self] result in
+        if result as? Bool == true { self?.pendingMissedCall = nil }
       }
       completionHandler()
       return

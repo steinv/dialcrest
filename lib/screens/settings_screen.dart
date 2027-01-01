@@ -415,13 +415,8 @@ class SettingsScreenState extends State<SettingsScreen> {
     // Stops this phone ringing / getting each line's messages, forgets the
     // credentials, and drops the anonymous Firebase identity so its account
     // claims can't be reused by whoever logs in next on this device.
+    // SignOutGate (HomeScreen) goes back to the sign-in screen when done.
     await widget.accountsService.removeAllAccounts();
-
-    if (!mounted) return;
-    Navigator.of(context).pushAndRemoveUntil(
-      MaterialPageRoute(builder: (_) => const AuthScreen()),
-      (route) => false,
-    );
   }
 
   /// Adds one more Twilio account, through the same sign-in screen. Once
@@ -462,14 +457,8 @@ class SettingsScreenState extends State<SettingsScreen> {
       ),
     );
     if (confirmed != true) return;
+    // HomeScreen follows: to the next account, or back to the sign-in screen.
     await accounts.removeAccount(accountSid);
-    // Removing the shown account replaces this screen with the next account's;
-    // removing the last one leaves it mounted, to go back to sign-in.
-    if (!mounted || accounts.services.isNotEmpty) return;
-    Navigator.of(context).pushAndRemoveUntil(
-      MaterialPageRoute(builder: (_) => const AuthScreen()),
-      (route) => false,
-    );
   }
 
   /// The Twilio accounts on this device: tap one to show its lines, remove

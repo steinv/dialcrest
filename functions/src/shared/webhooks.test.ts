@@ -162,6 +162,12 @@ describe('incomingMessagePush', () => {
         expect(incomingMessagePush({ ...fields, body }, true).data.body).not.toBe(body);
     });
 
+    it('tells the app when the data text is not the whole message', () => {
+        const push = incomingMessagePush({ ...fields, body: 'Ж'.repeat(1600) }, true);
+        expect(push.data.truncated).toBe('true');
+        expect(incomingMessagePush(fields, true).data).not.toHaveProperty('truncated');
+    });
+
     it('shortens the data text first, keeping the alert', () => {
         const body = 'Ж'.repeat(1600);
         const push = incomingMessagePush({ ...fields, body }, true);

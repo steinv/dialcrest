@@ -11,6 +11,8 @@ import 'package:twilio_voice/twilio_voice.dart';
 
 import '../models/twilio_account.dart';
 import 'account_auth_service.dart';
+import 'account_removal.dart';
+import 'device_setup.dart';
 import 'storage_service.dart';
 import 'subscription_service.dart';
 import 'twilio_service.dart';
@@ -26,6 +28,9 @@ import 'twilio_service.dart';
 /// handed to that account's service.
 class AccountsService extends ChangeNotifier {
   final StorageService _storage;
+  final AccountAuthService _auth;
+  final AccountRemoval _removal;
+  late final TwilioService Function(TwilioAccount account) _createService;
   late final SubscriptionService subscription;
 
   /// Keyed by account SID.
@@ -36,17 +41,19 @@ class AccountsService extends ChangeNotifier {
   /// from [FirebaseMessaging.onMessage]; on Android the app's own
   /// FirebaseMessagingService handles the push natively (so onMessage never
   /// reaches Dart there) and forwards it over [_incomingMessageChannel] as
-  /// `onForegroundMessage` while the app is resumed.
-  void Function(TwilioService account, String from, String body, String messageSid, String to)?
-      onIncomingMessage;
+  /// `onForegroundMessage` while the app is resumed. `truncated` means the
+  /// push only had room for the start of the text.
+  void Function(TwilioService account, String from, String body, String messageSid, String to,
+      {required bool truncated})? onIncomingMessage;
 
   /// The user tapped a notification for a text on [account] (app was
   /// backgrounded or killed): open that conversation.
   void Function(TwilioService account, String from, String body)? onOpenConversation;
 
   /// The user tapped a missed-call notification (iOS only: on Android that
-  /// notification belongs to the system dialer).
-  void Function()? onOpenCallHistory;
+  /// notification belongs to the system dialer). The account is the one that
+  /// was called, or null if the notification doesn't say.
+  void Function(TwilioService? account)? onOpenCallHistory;
 
   /// Android's equivalent of `FirebaseMessaging.onMessage` and
   /// `getInitialMessage()`/`onMessageOpenedApp` — see
@@ -70,7 +77,23 @@ class AccountsService extends ChangeNotifier {
   bool _started = false;
   bool _disposed = false;
 
-  AccountsService({required StorageService storageService}) : _storage = storageService;
+  /// True while accounts are being signed out; the UI is blocked then (see
+  /// SignOutGate).
+  bool get signingOut => _signingOut;
+  bool _signingOut = false;
+
+  /// [removal] must be the app's one instance, which it shares with sign-in.
+  /// [auth] and [serviceFactory] are for tests.
+  AccountsService({
+    required StorageService storageService,
+    required AccountRemoval removal,
+    AccountAuthService? auth,
+    TwilioService Function(TwilioAccount account)? serviceFactory,
+  })  : _storage = storageService,
+        _removal = removal,
+        _auth = auth ?? AccountAuthService.instance {
+    _createService = serviceFactory ?? _twilioService;
+  }
 
   /// The services of every signed-in account, in the order they were added.
   List<TwilioService> get services =>
@@ -117,6 +140,10 @@ class AccountsService extends ChangeNotifier {
     for (final account in _storage.accounts) {
       _startService(account);
     }
+    // Once for the whole device, not per account.
+    if (_storage.accounts.any((a) => _storage.getOnboardingCompleted(a.sid))) {
+      unawaited(DeviceSetup.instance.runStartup());
+    }
     unawaited(_initializePushRouting());
     unawaited(_refreshNames());
     // The line names are keyed by Voice identity, which includes the uid: a
@@ -128,6 +155,8 @@ class AccountsService extends ChangeNotifier {
   /// also re-syncs the line names the call screen shows.
   @override
   void notifyListeners() {
+    // A sign-out can outlive the screen that owns this.
+    if (_disposed) return;
     super.notifyListeners();
     _scheduleLineLabelSync();
   }
@@ -170,20 +199,20 @@ class AccountsService extends ChangeNotifier {
     // every RTDB reader ensureLinked()s itself, and offline falls back to
     // defaults. Links run one at a time in AccountAuthService.
     unawaited(
-      AccountAuthService.instance
+      _auth
           .ensureLinked(account.sid, account.authToken)
           .catchError((Object e) => debugPrint('Skipping account link for ${account.sid}: $e')),
     );
-    final service = TwilioService(
-      accountSid: account.sid,
-      authToken: account.authToken,
-      storageService: _storage,
-      entitlementProvider: () => subscription.currentEntitlement,
-      entitlementRecovery: subscription.recoverEntitlement,
-    );
-    _services[account.sid] = service;
-    return service;
+    return _services[account.sid] = _createService(account);
   }
+
+  TwilioService _twilioService(TwilioAccount account) => TwilioService(
+        accountSid: account.sid,
+        authToken: account.authToken,
+        storageService: _storage,
+        entitlementProvider: () => subscription.currentEntitlement,
+        entitlementRecovery: subscription.recoverEntitlement,
+      );
 
   /// Fetches each account's Twilio name, which can change in the console.
   Future<void> _refreshNames() async {
@@ -198,6 +227,7 @@ class AccountsService extends ChangeNotifier {
   /// in), starts its service and shows it. Throws [TooManyAccountsException] past
   /// [TwilioAccount.maxAccounts]. The credentials must already be validated.
   Future<TwilioService> addAccount(String accountSid, String authToken) async {
+    await _removal.settled;
     await _storage.addAccount(accountSid, authToken);
     final existing = _services.remove(accountSid);
     existing?.dispose();
@@ -216,30 +246,29 @@ class AccountsService extends ChangeNotifier {
   /// messages here, drops it from the identity's claims and forgets its
   /// credentials and cached history. Signing out the last account also drops
   /// the identity, so its claims can't be reused by whoever signs in next.
-  Future<void> removeAccount(String accountSid) async {
-    final service = _services.remove(accountSid);
-    // Before the claim goes: unregistering mints a token, which needs it.
-    await service?.unregisterDevice();
-    service?.dispose();
-    await _storage.removeAccount(accountSid);
-    if (_storage.hasCredentials()) {
-      await AccountAuthService.instance.unlink(accountSid);
-    } else {
-      await AccountAuthService.instance.signOut();
-    }
-    notifyListeners();
-  }
+  Future<void> removeAccount(String accountSid) => _signOut([accountSid]);
 
   /// Signs every account out of this device.
-  Future<void> removeAllAccounts() async {
-    for (final sid in _storage.accounts.map((a) => a.sid).toList()) {
-      final service = _services.remove(sid);
-      await service?.unregisterDevice();
-      service?.dispose();
-      await _storage.removeAccount(sid);
-    }
-    await AccountAuthService.instance.signOut();
+  Future<void> removeAllAccounts() => _signOut(_storage.accounts.map((a) => a.sid).toList());
+
+  Future<void> _signOut(List<String> accountSids) async {
+    if (_signingOut) return;
+    _signingOut = true;
     notifyListeners();
+    final leaving = {for (final sid in accountSids) sid: _services[sid]};
+    try {
+      await _removal.signOut(
+        accountSids,
+        retire: (sid) async => await leaving[sid]?.retire() ?? true,
+      );
+    } finally {
+      for (final MapEntry(key: sid, value: service) in leaving.entries) {
+        service?.dispose();
+        _services.remove(sid);
+      }
+      _signingOut = false;
+      notifyListeners();
+    }
   }
 
   @override
@@ -272,6 +301,23 @@ class AccountsService extends ChangeNotifier {
   TwilioService? _route(Object? accountSid) {
     if (accountSid is String && accountSid.isNotEmpty) return _services[accountSid];
     return active;
+  }
+
+  /// The account a call came in on, from the Voice identity that was called:
+  /// `client:<AccountSid>_<uid>` (deviceIdentity in
+  /// functions/src/shared/webhooks.ts). Null if it names no signed-in account.
+  TwilioService? accountForIdentity(String? identity) {
+    final sid = RegExp(r'^(?:client:)?(AC[0-9a-f]{32})_').firstMatch(identity ?? '')?.group(1);
+    return sid == null ? null : _services[sid];
+  }
+
+  /// Opens the call history for a tapped missed-call notification ([tap]:
+  /// `{to: <called Voice identity>}`). Returns whether the UI took it.
+  bool _handleMissedCallTap(Object? tap) {
+    final handler = onOpenCallHistory;
+    if (handler == null) return false;
+    handler(accountForIdentity(tap is Map ? tap['to'] as String? : null));
+    return true;
   }
 
   // ---- Push routing --------------------------------------------------------
@@ -319,9 +365,7 @@ class AccountsService extends ChangeNotifier {
             return _handleNativeForegroundMessage(call.arguments);
           case 'onOpenCallHistory':
             // AppDelegate keeps the tap pending for getInitialOpenCallHistory unless this is true.
-            final handler = onOpenCallHistory;
-            handler?.call();
-            return handler != null;
+            return _handleMissedCallTap(call.arguments);
         }
         return null;
       });
@@ -329,8 +373,9 @@ class AccountsService extends ChangeNotifier {
           .invokeMethod<Map<Object?, Object?>>('getInitialIncomingMessage');
       _handleNativeExtras(initialExtras);
       if (Platform.isIOS) {
-        final openCallHistory = await _incomingMessageChannel.invokeMethod<bool>('getInitialOpenCallHistory');
-        if (openCallHistory == true) onOpenCallHistory?.call();
+        final missedCall =
+            await _incomingMessageChannel.invokeMethod<Map<Object?, Object?>>('getInitialOpenCallHistory');
+        if (missedCall != null) _handleMissedCallTap(missedCall);
 
         // The incoming-message push is an alert iOS shows by itself (see
         // incomingMessageApns in functions/src/shared/webhooks.ts); its taps
@@ -378,6 +423,7 @@ class AccountsService extends ChangeNotifier {
       message.data['body'] ?? '',
       message.data['messageSid'] ?? '',
       message.data['to'] ?? '',
+      truncated: message.data['truncated'] == 'true',
     );
   }
 
@@ -400,6 +446,7 @@ class AccountsService extends ChangeNotifier {
       (arguments['body'] as String?) ?? '',
       (arguments['messageSid'] as String?) ?? '',
       (arguments['to'] as String?) ?? '',
+      truncated: arguments['truncated'] == 'true',
     );
     return true;
   }
